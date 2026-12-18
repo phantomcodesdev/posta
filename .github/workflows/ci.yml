@@ -1,0 +1,127 @@
+name: CI & Production Build Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-and-unit-tests:
+    name: Format, Typecheck, Lint, Unit Tests & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check formatting (Prettier)
+        run: npm run format:check
+
+      - name: Validate Prisma schema & generate client
+        run: npm run prisma:validate && npm run prisma:generate
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run ESLint (strictTypeChecked)
+        run: npm run lint
+
+      - name: Run automated unit & security test suite
+        run: npm run test:unit
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Verify production build entrypoints
+        run: |
+          test -f dist/server.js
+          test -f dist/receiver.js
+          test -f dist/worker.js
+
+  docker-build-check:
+    name: Verify Production Docker Image Build
+    runs-on: ubuntu-latest
+    needs: [quality-and-unit-tests]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production container target (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: production
+          push: false
+          load: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  staging-integration-tests:
+    name: Staging Neon + Redis Integration Tests
+    runs-on: ubuntu-latest
+    needs: [quality-and-unit-tests]
+    timeout-minutes: 25
+    # Runs only when a dedicated STAGING Neon database secret is configured in GitHub Secrets.
+    # Never point CI at the production database.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+        # Use noeviction + AOF matching production BullMQ requirements
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npm run prisma:generate
+
+      - name: Run staging migrations and full integration suite
+        env:
+          DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+          DIRECT_DATABASE_URL: ${{ secrets.STAGING_DIRECT_DATABASE_URL }}
+          REDIS_URL: redis://127.0.0.1:6379
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "STAGING_DATABASE_URL secret not configured; skipping live staging integration job."
+            exit 0
+          fi
+          npm run prisma:migrate:deploy
+          npm run test:integration

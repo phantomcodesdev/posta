@@ -1,0 +1,88 @@
+export {
+  TelegramAmbiguousTimeoutError,
+  TelegramBotAuthError,
+  TelegramDeliveryError,
+  TelegramDestinationAccessError,
+  TelegramEditNotAllowedError,
+  TelegramEditUnsupportedError,
+  TelegramInvalidContentError,
+  TelegramInvalidDestinationError,
+  TelegramMediaRestrictionError,
+  TelegramMediaTooLargeError,
+  TelegramMessageNotModifiedError,
+  TelegramPartialAlbumDeliveryError,
+  TelegramPermissionError,
+  TelegramRateLimitError,
+  TelegramServerError,
+  TelegramTransientNetworkError,
+  TelegramUnsupportedMediaError,
+  classifyTelegramDeliveryError,
+  type PartialAlbumSentItem,
+  type TelegramDeliveryErrorCode,
+  type TelegramDeliveryErrorOptions,
+} from './delivery-errors.js';
+export {
+  createTelegramEditSynchronizer,
+  type CreateTelegramEditSynchronizerOptions,
+  type EditSyncExecutionRequest,
+  type EditSyncExecutionResponse,
+  type EditSyncStageExecutor,
+  type TelegramEditOperation,
+} from './telegram-editor.js';
+export {
+  InvalidDeliveryStateTransitionError,
+  assertValidDeliveryTransition,
+  isTerminalDeliveryStatus,
+  isValidDeliveryTransition,
+  toCanonicalDeliveryState,
+  type CanonicalDeliveryState,
+} from './delivery-state-machine.js';
+export {
+  TELEGRAM_MAX_ALBUM_ITEMS,
+  TELEGRAM_MIN_ALBUM_ITEMS,
+  buildAlbumInputMediaEntry,
+  getAlbumCompatibilityFamily,
+  isAlbumGroupableKind,
+  planAlbumDeliveryBatches,
+  type AlbumCompatibilityFamily,
+  type AlbumDeliverySourceItem,
+  type BuiltAlbumMediaEntry,
+  type PlannedAlbumBatch,
+  type ResolvedAlbumDeliveryItem,
+  type SupportedInputMediaItem,
+} from './media-album.planner.js';
+export {
+  TELEGRAM_BOT_API_MAX_DOWNLOAD_BYTES,
+  TELEGRAM_BOT_API_MAX_UPLOAD_BYTES,
+  createTempMediaManager,
+  sanitizeMediaFileName,
+  type CreateTempMediaManagerOptions,
+  type DownloadTelegramFileParams,
+  type TempMediaFileHandle,
+  type TempMediaManager,
+} from './media-temp-storage.js';
+export {
+  createTelegramRateLimiter,
+  type CreateTelegramRateLimiterOptions,
+  type RateLimitSlotResult,
+  type TelegramRateLimiter,
+} from './rate-limiter.js';
+export {
+  TELEGRAM_MAX_CAPTION_LENGTH,
+  TELEGRAM_MAX_MESSAGE_LENGTH,
+  escapeTelegramHtml,
+  extractIncomingPayloadMetadata,
+  formatTranslatedTextAsTelegramHtml,
+  prepareFormattedTelegramTextParts,
+  renderEntitiesToTelegramHtml,
+  splitPlainTextForTelegram,
+  type PreparedTelegramTextParts,
+  type SerializedMessageEntity,
+  type StoredIncomingPayloadMetadata,
+  type StoredMediaDescriptor,
+  type StoredMediaKind,
+} from './telegram-formatter.js';
+export {
+  createTelegramDeliverySender,
+  type CreateTelegramDeliverySenderOptions,
+} from './telegram-sender.js';

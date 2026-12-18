@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Environment files (keep real secrets out of version control)
+.env
+.env.*
+!env.example
+
+# Generated Prisma Client
+/generated/prisma
+/src/generated/prisma
+
+# Build & test outputs
+dist/
+coverage/
+*.tsbuildinfo
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store

@@ -1,0 +1,141 @@
+# Production multi-process deployment template (self-hosted VPS / Docker host).
+# For managed cloud PaaS (Railway / Fly.io / Render) with managed Redis TLS (rediss://),
+# deploy the same Dockerfile image as separate `receiver` and `worker` services
+# pointing to your managed Redis TLS endpoint and Neon PostgreSQL database.
+#
+# Never commit real secrets. Provide runtime secrets via an external .env.production file
+# or platform secret manager (`docker compose -f docker-compose.prod.yml --env-file .env.production up -d`).
+
+services:
+  receiver:
+    build:
+      context: .
+      target: production
+    image: posta:production
+    container_name: posta-receiver
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: ['node', 'dist/receiver.js']
+    environment:
+      NODE_ENV: production
+      PROCESS_ROLE: receiver
+      PORT: '3000'
+      LOG_LEVEL: info
+      TELEGRAM_MODE: webhook
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
+      DIRECT_DATABASE_URL: ${DIRECT_DATABASE_URL:-}
+      DATABASE_POOL_MAX: ${RECEIVER_DATABASE_POOL_MAX:-10}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL must be set}
+      BOT_TOKEN: ${BOT_TOKEN:?BOT_TOKEN must be set}
+      WEBHOOK_DOMAIN: ${WEBHOOK_DOMAIN:?WEBHOOK_DOMAIN must be set}
+      WEBHOOK_PATH: ${WEBHOOK_PATH:-/telegram/webhook}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET must be set}
+      ABUSE_COMMAND_RATE_LIMIT_MAX: ${ABUSE_COMMAND_RATE_LIMIT_MAX:-40}
+      ABUSE_REGISTRATION_RATE_LIMIT_MAX: ${ABUSE_REGISTRATION_RATE_LIMIT_MAX:-15}
+      ABUSE_MAX_DESTINATIONS_PER_USER: ${ABUSE_MAX_DESTINATIONS_PER_USER:-20}
+      ABUSE_MANUAL_RETRY_RATE_LIMIT_MAX: ${ABUSE_MANUAL_RETRY_RATE_LIMIT_MAX:-10}
+      ABUSE_SOURCE_INGESTION_RATE_LIMIT_MAX: ${ABUSE_SOURCE_INGESTION_RATE_LIMIT_MAX:-60}
+      LIFETIME_ACCESS_PRICE_USD: ${LIFETIME_ACCESS_PRICE_USD:-500}
+      LIFETIME_ACCESS_CURRENCY: ${LIFETIME_ACCESS_CURRENCY:-USD}
+      LIFETIME_BONUS_CREDITS: ${LIFETIME_BONUS_CREDITS:-2000}
+      CREDITS_PER_DELIVERY: ${CREDITS_PER_DELIVERY:-1}
+      CREDITS_PER_USD: ${CREDITS_PER_USD:-100}
+      MAX_CREDIT_PURCHASE_USD: ${MAX_CREDIT_PURCHASE_USD:-}
+      HELEKET_MERCHANT_ID: ${HELEKET_MERCHANT_ID:-}
+      HELEKET_PAYMENT_API_KEY: ${HELEKET_PAYMENT_API_KEY:-}
+      HELEKET_API_BASE_URL: ${HELEKET_API_BASE_URL:-https://api.heleket.hk}
+      HELEKET_WEBHOOK_PATH: ${HELEKET_WEBHOOK_PATH:-/payments/heleket/webhook}
+      HELEKET_WEBHOOK_CALLBACK_URL: ${HELEKET_WEBHOOK_CALLBACK_URL:-}
+      HELEKET_ALLOWED_WEBHOOK_IPS: ${HELEKET_ALLOWED_WEBHOOK_IPS:-31.133.220.8}
+      HELEKET_INVOICE_LIFETIME_SECONDS: ${HELEKET_INVOICE_LIFETIME_SECONDS:-3600}
+      HELEKET_RECONCILIATION_ENABLED: 'false'
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_TELEGRAM_USER_IDS: ${ADMIN_TELEGRAM_USER_IDS:-}
+      ADMIN_SESSION_TTL_SECONDS: ${ADMIN_SESSION_TTL_SECONDS:-1800}
+      ADMIN_INACTIVITY_TIMEOUT_SECONDS: ${ADMIN_INACTIVITY_TIMEOUT_SECONDS:-600}
+      ADMIN_MAX_LOGIN_ATTEMPTS: ${ADMIN_MAX_LOGIN_ATTEMPTS:-5}
+      ADMIN_LOCKOUT_SECONDS: ${ADMIN_LOCKOUT_SECONDS:-900}
+      ADMIN_LOGIN_RATE_LIMIT_MAX: ${ADMIN_LOGIN_RATE_LIMIT_MAX:-10}
+      ADMIN_LOGIN_RATE_LIMIT_WINDOW_SECONDS: ${ADMIN_LOGIN_RATE_LIMIT_WINDOW_SECONDS:-60}
+    ports:
+      # Bind to loopback only; terminate TLS at reverse proxy (Caddy / Nginx / Cloudflare Tunnel).
+      - '127.0.0.1:3000:3000'
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:3000/readyz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '5'
+
+  worker:
+    build:
+      context: .
+      target: production
+    image: posta:production
+    container_name: posta-worker
+    restart: unless-stopped
+    stop_grace_period: 30s
+    command: ['node', 'dist/worker.js']
+    environment:
+      NODE_ENV: production
+      PROCESS_ROLE: worker
+      PORT: '3001'
+      LOG_LEVEL: info
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
+      DATABASE_POOL_MAX: ${WORKER_DATABASE_POOL_MAX:-20}
+      REDIS_URL: ${REDIS_URL:?REDIS_URL must be set}
+      BOT_TOKEN: ${BOT_TOKEN:?BOT_TOKEN must be set}
+      TRANSLATION_PROVIDER: ${TRANSLATION_PROVIDER:-openai}
+      TRANSLATION_FAILURE_POLICY: ${TRANSLATION_FAILURE_POLICY:-retry}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      WORKER_CONCURRENCY_INCOMING: ${WORKER_CONCURRENCY_INCOMING:-5}
+      WORKER_CONCURRENCY_DISTRIBUTION: ${WORKER_CONCURRENCY_DISTRIBUTION:-6}
+      WORKER_CONCURRENCY_TRANSLATION: ${WORKER_CONCURRENCY_TRANSLATION:-6}
+      WORKER_CONCURRENCY_DELIVERY: ${WORKER_CONCURRENCY_DELIVERY:-10}
+      OUTBOX_POLL_INTERVAL_MS: ${OUTBOX_POLL_INTERVAL_MS:-1000}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_TELEGRAM_CHAT_ID: ${ALERT_TELEGRAM_CHAT_ID:-}
+      LIFETIME_ACCESS_PRICE_USD: ${LIFETIME_ACCESS_PRICE_USD:-500}
+      LIFETIME_ACCESS_CURRENCY: ${LIFETIME_ACCESS_CURRENCY:-USD}
+      LIFETIME_BONUS_CREDITS: ${LIFETIME_BONUS_CREDITS:-2000}
+      CREDITS_PER_DELIVERY: ${CREDITS_PER_DELIVERY:-1}
+      CREDITS_PER_USD: ${CREDITS_PER_USD:-100}
+      MAX_CREDIT_PURCHASE_USD: ${MAX_CREDIT_PURCHASE_USD:-}
+      HELEKET_MERCHANT_ID: ${HELEKET_MERCHANT_ID:-}
+      HELEKET_PAYMENT_API_KEY: ${HELEKET_PAYMENT_API_KEY:-}
+      HELEKET_API_BASE_URL: ${HELEKET_API_BASE_URL:-https://api.heleket.hk}
+      HELEKET_RECONCILIATION_ENABLED: ${HELEKET_RECONCILIATION_ENABLED:-true}
+      HELEKET_RECONCILIATION_INTERVAL_MS: ${HELEKET_RECONCILIATION_INTERVAL_MS:-60000}
+      HELEKET_RECONCILIATION_BATCH_SIZE: ${HELEKET_RECONCILIATION_BATCH_SIZE:-20}
+      HELEKET_RECONCILIATION_REQUEST_DELAY_MS: ${HELEKET_RECONCILIATION_REQUEST_DELAY_MS:-250}
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:3001/readyz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '5'

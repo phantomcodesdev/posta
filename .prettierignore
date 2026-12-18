@@ -1,0 +1,12 @@
+dist/
+node_modules/
+generated/
+src/generated/
+coverage/
+package-lock.json
+skills-lock.json
+prisma7.config.ts
+docs/
+.agents/
+.claude/
+.windsurf/

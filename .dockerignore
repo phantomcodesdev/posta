@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+node_modules
+dist
+coverage
+tests
+docs
+scripts
+.agents
+.claude
+.windsurf
+*.log
+.DS_Store
+docker-compose*.yml

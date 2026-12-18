@@ -1,0 +1,893 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  DEACTIVATED
+}
+
+enum SourceStatus {
+  ACTIVE
+  INACTIVE
+  PERMISSION_ERROR
+  REMOVED
+}
+
+enum DestinationStatus {
+  ACTIVE
+  PAUSED
+  PERMISSION_ERROR
+  REMOVED
+}
+
+enum IncomingMessageType {
+  TEXT
+  PHOTO
+  VIDEO
+  DOCUMENT
+  AUDIO
+  ANIMATION
+  VOICE
+  VIDEO_NOTE
+  STICKER
+  OTHER
+}
+
+enum MediaGroupStatus {
+  COLLECTING
+  PROCESSING
+  PROCESSED
+  SKIPPED
+  FAILED
+}
+
+enum IncomingMessageStatus {
+  RECEIVED
+  QUEUED
+  PROCESSING
+  PROCESSED
+  SKIPPED
+  FAILED
+}
+
+enum TranslationStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+enum DeliveryStatus {
+  PENDING
+  QUEUED
+  DELIVERING
+  DELIVERED
+  RETRYING
+  FAILED
+  SKIPPED
+  CANCELLED
+  UNCERTAIN
+}
+
+enum OutboxQueue {
+  INCOMING_POSTS
+  USER_DISTRIBUTION
+  TRANSLATIONS
+  DELIVERIES
+}
+
+enum OutboxStatus {
+  PENDING
+  DISPATCHING
+  DISPATCHED
+  DEAD_LETTER
+}
+
+enum EditSyncStatus {
+  PENDING
+  QUEUED
+  SYNCING
+  SYNCED
+  UNCHANGED
+  SKIPPED
+  FALLBACK_APPLIED
+  RETRYING
+  FAILED
+  UNCERTAIN
+}
+
+enum DeliveryAttemptStatus {
+  STARTED
+  SUCCEEDED
+  RATE_LIMITED
+  RETRYABLE_FAILED
+  PERMANENT_FAILED
+  AMBIGUOUS
+}
+
+enum AccountAccessState {
+  PAYMENT_REQUIRED
+  LIFETIME_ACTIVE
+  EXEMPT
+  SUSPENDED
+}
+
+enum PaymentProvider {
+  HELEKET
+}
+
+enum PaymentOrderKind {
+  LIFETIME_ACCESS
+  CREDIT_PACK
+}
+
+enum InvoiceType {
+  CREDIT_PURCHASE
+  LIFETIME_PURCHASE
+}
+
+enum PaymentOrderStatus {
+  PENDING
+  AWAITING_PAYMENT
+  VERIFYING
+  PAID
+  FAILED
+  EXPIRED
+  CANCELLED
+  UNDERPAID
+  OVERPAID
+  REVIEW_REQUIRED
+  DISPUTED
+  REVERSED
+}
+
+enum CreditTransactionType {
+  LIFETIME_BONUS
+  PURCHASED_CREDITS
+  ADMIN_GRANT
+  ADMIN_REVOCATION
+  CREDIT_RESERVATION
+  CREDIT_RESERVATION_RELEASE
+  DELIVERY_DEBIT
+  REVERSAL_CORRECTION
+  ADMIN_ADJUSTMENT
+  REFUND_REVERSAL_FLAG
+}
+
+enum CreditCategory {
+  LIFETIME_COMPLIMENTARY
+  ADMIN_COMPLIMENTARY
+  PURCHASED
+  MIXED
+  SYSTEM
+}
+
+enum CreditReservationStatus {
+  HELD
+  CAPTURED
+  RELEASED
+}
+
+enum AdminAuditAction {
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  LOGIN_LOCKED_OUT
+  LOGOUT
+  SESSION_EXPIRED
+  EXEMPTION_ADDED
+  EXEMPTION_REMOVED
+  CREDITS_GRANTED
+  CREDITS_REVOKED
+  CREDIT_CORRECTION
+  USER_SUSPENDED
+  USER_RESTORED
+  LIFETIME_PRICE_CHANGED
+  CREDIT_PACKAGE_UPDATED
+  BILLING_CONFIG_UPDATED
+  PAYMENT_REVIEWED
+}
+
+model User {
+  id             String     @id @default(cuid())
+  telegramUserId String     @unique @map("telegram_user_id")
+  username       String?
+  firstName      String?    @map("first_name")
+  status         UserStatus @default(ACTIVE)
+  createdAt      DateTime   @default(now()) @map("created_at")
+  updatedAt      DateTime   @updatedAt @map("updated_at")
+
+  settings            UserSettings?
+  entitlement         UserEntitlement?
+  paymentOrders       PaymentOrder[]
+  creditTransactions  CreditTransaction[]
+  adminCreditGrants   AdminCreditGrant[]
+  creditReservations  CreditReservation[]
+  adminAuditLogs      AdminAuditLog[]
+  sources             Source[]
+  destinations        Destination[]
+  incomingMediaGroups IncomingMediaGroup[]
+  incomingMessages    IncomingMessage[]
+  deliveries          Delivery[]
+  deliveryAttempts    DeliveryAttempt[]
+  deliveryMediaItems  DeliveryMediaItem[]
+  messageSyncMappings MessageSyncMapping[]
+  deliveryEditSyncs   DeliveryEditSync[]
+  outboxEvents        OutboxEvent[]
+  deadLetterJobs      DeadLetterJob[]
+
+  @@map("users")
+}
+
+model UserSettings {
+  id                      String   @id @default(cuid())
+  userId                  String   @unique @map("user_id")
+  defaultSourceLanguage   String?  @map("default_source_language")
+  translationTone         String   @default("default") @map("translation_tone")
+  translationInstructions String?  @map("translation_instructions")
+  preserveFormatting      Boolean  @default(true) @map("preserve_formatting")
+  notifyOnDeliveryFailure Boolean  @default(true) @map("notify_on_delivery_failure")
+  createdAt               DateTime @default(now()) @map("created_at")
+  updatedAt               DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_settings")
+}
+
+model Source {
+  id                String       @id @default(cuid())
+  userId            String       @map("user_id")
+  /// Set to `userId` when status is ACTIVE and NULL otherwise.
+  /// PostgreSQL UNIQUE permits multiple NULLs while guaranteeing at most one ACTIVE source per user.
+  activeOwnerUserId String?      @unique @map("active_owner_user_id")
+  telegramChannelId String       @map("telegram_channel_id")
+  title             String
+  username          String?
+  status            SourceStatus @default(ACTIVE)
+  verifiedAt        DateTime?    @map("verified_at")
+  createdAt         DateTime     @default(now()) @map("created_at")
+  updatedAt         DateTime     @updatedAt @map("updated_at")
+
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  incomingMediaGroups IncomingMediaGroup[]
+  incomingMessages    IncomingMessage[]
+  messageSyncMappings MessageSyncMapping[]
+
+  @@unique([id, userId])
+  @@index([telegramChannelId, status])
+  @@index([userId, status])
+  @@map("sources")
+}
+
+model Destination {
+  id                String            @id @default(cuid())
+  userId            String            @map("user_id")
+  telegramChannelId String            @map("telegram_channel_id")
+  title             String
+  username          String?
+  targetLanguage    String            @map("target_language")
+  status            DestinationStatus @default(ACTIVE)
+  botCanPost        Boolean           @default(false) @map("bot_can_post")
+  lastVerifiedAt    DateTime?         @map("last_verified_at")
+  createdAt         DateTime          @default(now()) @map("created_at")
+  updatedAt         DateTime          @updatedAt @map("updated_at")
+
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveries          Delivery[]
+  deliveryAttempts    DeliveryAttempt[]
+  messageSyncMappings MessageSyncMapping[]
+  deliveryEditSyncs   DeliveryEditSync[]
+
+  @@unique([userId, telegramChannelId])
+  @@unique([id, userId])
+  @@index([userId, status])
+  @@map("destinations")
+}
+
+model IncomingMediaGroup {
+  id                   String           @id @default(cuid())
+  userId               String           @map("user_id")
+  sourceId             String           @map("source_id")
+  telegramChannelId    String           @map("telegram_channel_id")
+  telegramMediaGroupId String           @map("telegram_media_group_id")
+  status               MediaGroupStatus @default(COLLECTING)
+  itemCount            Int              @default(0) @map("item_count")
+  firstReceivedAt      DateTime         @default(now()) @map("first_received_at")
+  lastItemReceivedAt   DateTime         @default(now()) @map("last_item_received_at")
+  readyAt              DateTime         @map("ready_at")
+  processedAt          DateTime?        @map("processed_at")
+  createdAt            DateTime         @default(now()) @map("created_at")
+  updatedAt            DateTime         @updatedAt @map("updated_at")
+
+  user       User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  source     Source            @relation(fields: [sourceId, userId], references: [id, userId], onDelete: Cascade)
+  items      IncomingMessage[]
+  deliveries Delivery[]
+
+  @@unique([id, userId])
+  @@unique([sourceId, telegramChannelId, telegramMediaGroupId])
+  @@index([status, readyAt])
+  @@index([createdAt])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("incoming_media_groups")
+}
+
+model IncomingMessage {
+  id                   String                @id @default(cuid())
+  userId               String                @map("user_id")
+  sourceId             String                @map("source_id")
+  incomingMediaGroupId String?               @map("incoming_media_group_id")
+  telegramChannelId    String                @map("telegram_channel_id")
+  telegramMessageId    String                @map("telegram_message_id")
+  telegramUpdateId     String?               @map("telegram_update_id")
+  mediaGroupId         String?               @map("media_group_id")
+  messageType          IncomingMessageType   @map("message_type")
+  textContent          String?               @map("text_content")
+  captionContent       String?               @map("caption_content")
+  contentFingerprint   String?               @map("content_fingerprint")
+  editFingerprint      String?               @map("edit_fingerprint")
+  editVersion          Int                   @default(0) @map("edit_version")
+  payloadJson          Json?                 @map("payload_json")
+  status               IncomingMessageStatus @default(RECEIVED)
+  sourcePublishedAt    DateTime?             @map("source_published_at")
+  sourceEditedAt       DateTime?             @map("source_edited_at")
+  receivedAt           DateTime              @default(now()) @map("received_at")
+  processedAt          DateTime?             @map("processed_at")
+  contentPurgedAt      DateTime?             @map("content_purged_at")
+  updatedAt            DateTime              @updatedAt @map("updated_at")
+
+  user                   User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  source                 Source               @relation(fields: [sourceId, userId], references: [id, userId], onDelete: Cascade)
+  incomingMediaGroup     IncomingMediaGroup?  @relation(fields: [incomingMediaGroupId], references: [id], onDelete: SetNull)
+  deliveries             Delivery[]
+  deliveryMediaItems     DeliveryMediaItem[]
+  messageSyncMappings    MessageSyncMapping[]
+  deliveryEditSyncs      DeliveryEditSync[]
+  originatedTranslations Translation[]
+
+  @@unique([id, userId])
+  @@unique([sourceId, telegramChannelId, telegramMessageId])
+  @@index([telegramChannelId, telegramMessageId])
+  @@index([incomingMediaGroupId])
+  @@index([status, receivedAt])
+  @@index([contentPurgedAt, receivedAt])
+  @@index([userId, status])
+  @@index([userId, receivedAt(sort: Desc)])
+  @@map("incoming_messages")
+}
+
+model Translation {
+  id                      String            @id @default(cuid())
+  sourceIncomingMessageId String?           @map("source_incoming_message_id")
+  contentFingerprint      String            @map("content_fingerprint")
+  configFingerprint       String            @default("default") @map("config_fingerprint")
+  sourceLanguage          String?           @map("source_language")
+  targetLanguage          String            @map("target_language")
+  translatedContent       String?           @map("translated_content")
+  provider                String
+  status                  TranslationStatus @default(PENDING)
+  sameLanguageBypass      Boolean           @default(false) @map("same_language_bypass")
+  errorCode               String?           @map("error_code")
+  errorMessage            String?           @map("error_message")
+  durationMs              Int?              @map("duration_ms")
+  createdAt               DateTime          @default(now()) @map("created_at")
+  updatedAt               DateTime          @updatedAt @map("updated_at")
+
+  sourceIncomingMessage IncomingMessage?    @relation(fields: [sourceIncomingMessageId], references: [id], onDelete: SetNull)
+  deliveries            Delivery[]
+  deliveryMediaItems    DeliveryMediaItem[]
+  deliveryEditSyncs     DeliveryEditSync[]
+
+  @@unique([contentFingerprint, configFingerprint, targetLanguage, provider])
+  @@index([status, createdAt])
+  @@index([createdAt])
+  @@index([sourceIncomingMessageId])
+  @@map("translations")
+}
+
+model Delivery {
+  id                            String         @id @default(cuid())
+  userId                        String         @map("user_id")
+  incomingMessageId             String         @map("incoming_message_id")
+  incomingMediaGroupId          String?        @map("incoming_media_group_id")
+  destinationId                 String         @map("destination_id")
+  translationId                 String?        @map("translation_id")
+  idempotencyKey                String?        @unique @map("idempotency_key")
+  telegramDestinationMessageId  String?        @map("telegram_destination_message_id")
+  telegramDestinationMessageIds Json?          @map("telegram_destination_message_ids")
+  destinationMediaGroupId       String?        @map("destination_media_group_id")
+  status                        DeliveryStatus @default(PENDING)
+  attemptCount                  Int            @default(0) @map("attempt_count")
+  attemptToken                  String?        @map("attempt_token")
+  claimedAt                     DateTime?      @map("claimed_at")
+  externalSendStartedAt         DateTime?      @map("external_send_started_at")
+  externalSendCompletedAt       DateTime?      @map("external_send_completed_at")
+  reconciliationNote            String?        @map("reconciliation_note")
+  lastError                     String?        @map("last_error")
+  exemptAtDelivery              Boolean        @default(false) @map("exempt_at_delivery")
+  queueWaitMs                   Int?           @map("queue_wait_ms")
+  translationDurationMs         Int?           @map("translation_duration_ms")
+  deliveryDurationMs            Int?           @map("delivery_duration_ms")
+  totalLatencyMs                Int?           @map("total_latency_ms")
+  createdAt                     DateTime       @default(now()) @map("created_at")
+  deliveredAt                   DateTime?      @map("delivered_at")
+  updatedAt                     DateTime       @updatedAt @map("updated_at")
+
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  incomingMessage     IncomingMessage      @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: NoAction)
+  incomingMediaGroup  IncomingMediaGroup?  @relation(fields: [incomingMediaGroupId], references: [id], onDelete: SetNull)
+  destination         Destination          @relation(fields: [destinationId, userId], references: [id, userId], onDelete: Cascade)
+  translation         Translation?         @relation(fields: [translationId], references: [id], onDelete: SetNull)
+  attempts            DeliveryAttempt[]
+  mediaItems          DeliveryMediaItem[]
+  messageSyncMappings MessageSyncMapping[]
+  deliveryEditSyncs   DeliveryEditSync[]
+
+  @@unique([id, userId])
+  @@unique([userId, incomingMessageId, destinationId])
+  @@index([status, createdAt])
+  @@index([status, claimedAt])
+  @@index([translationId, status])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, status, createdAt(sort: Desc)])
+  @@index([userId, status, deliveredAt(sort: Desc)])
+  @@index([incomingMessageId, status])
+  @@index([incomingMediaGroupId, destinationId])
+  @@index([destinationId, status])
+  @@map("deliveries")
+}
+
+model DeliveryAttempt {
+  id                String                @id @default(cuid())
+  deliveryId        String                @map("delivery_id")
+  userId            String                @map("user_id")
+  destinationId     String                @map("destination_id")
+  attemptNumber     Int                   @map("attempt_number")
+  jobId             String?               @map("job_id")
+  attemptToken      String?               @map("attempt_token")
+  status            DeliveryAttemptStatus @default(STARTED)
+  errorCategory     String?               @map("error_category")
+  errorCode         String?               @map("error_code")
+  errorMessage      String?               @map("error_message")
+  retryAfterMs      Int?                  @map("retry_after_ms")
+  nextRetryAt       DateTime?             @map("next_retry_at")
+  telegramMessageId String?               @map("telegram_message_id")
+  durationMs        Int?                  @map("duration_ms")
+  startedAt         DateTime              @default(now()) @map("started_at")
+  completedAt       DateTime?             @map("completed_at")
+
+  delivery    Delivery    @relation(fields: [deliveryId, userId], references: [id, userId], onDelete: Cascade)
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  destination Destination @relation(fields: [destinationId, userId], references: [id, userId], onDelete: Cascade)
+
+  @@index([deliveryId, attemptNumber])
+  @@index([userId, startedAt(sort: Desc)])
+  @@index([status, startedAt])
+  @@map("delivery_attempts")
+}
+
+model DeliveryMediaItem {
+  id                           String   @id @default(cuid())
+  deliveryId                   String   @map("delivery_id")
+  userId                       String   @map("user_id")
+  incomingMessageId            String   @map("incoming_message_id")
+  itemOrder                    Int      @map("item_order")
+  mediaKind                    String   @map("media_kind")
+  sourceTelegramMessageId      String   @map("source_telegram_message_id")
+  destinationTelegramMessageId String?  @map("destination_telegram_message_id")
+  destinationMediaGroupId      String?  @map("destination_media_group_id")
+  translationId                String?  @map("translation_id")
+  createdAt                    DateTime @default(now()) @map("created_at")
+  updatedAt                    DateTime @updatedAt @map("updated_at")
+
+  user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  delivery        Delivery        @relation(fields: [deliveryId, userId], references: [id, userId], onDelete: Cascade)
+  incomingMessage IncomingMessage @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: NoAction)
+  translation     Translation?    @relation(fields: [translationId], references: [id], onDelete: SetNull)
+
+  @@unique([deliveryId, incomingMessageId])
+  @@index([deliveryId, itemOrder])
+  @@index([incomingMessageId])
+  @@index([translationId])
+  @@map("delivery_media_items")
+}
+
+model MessageSyncMapping {
+  id                              String              @id @default(cuid())
+  userId                          String              @map("user_id")
+  sourceId                        String              @map("source_id")
+  incomingMessageId               String              @map("incoming_message_id")
+  deliveryId                      String              @map("delivery_id")
+  destinationId                   String              @map("destination_id")
+  sourceTelegramChannelId         String              @map("source_telegram_channel_id")
+  sourceTelegramMessageId         String              @map("source_telegram_message_id")
+  sourceMediaGroupId              String?             @map("source_media_group_id")
+  destinationTelegramChannelId    String              @map("destination_telegram_channel_id")
+  destinationTelegramMessageId    String              @map("destination_telegram_message_id")
+  destinationOverflowMessageIds   Json?               @map("destination_overflow_message_ids")
+  destinationMediaGroupId         String?             @map("destination_media_group_id")
+  originalMessageType             IncomingMessageType @map("original_message_type")
+  lastSyncedMediaFileUniqueId     String?             @map("last_synced_media_file_unique_id")
+  lastSyncedEditFingerprint       String?             @map("last_synced_edit_fingerprint")
+  lastSyncedEditVersion           Int                 @default(0) @map("last_synced_edit_version")
+  deliveredAt                     DateTime            @default(now()) @map("delivered_at")
+  lastEditedAt                    DateTime?           @map("last_edited_at")
+  createdAt                       DateTime            @default(now()) @map("created_at")
+  updatedAt                       DateTime            @updatedAt @map("updated_at")
+
+  user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  source          Source             @relation(fields: [sourceId, userId], references: [id, userId], onDelete: Cascade)
+  incomingMessage IncomingMessage    @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: NoAction)
+  delivery        Delivery           @relation(fields: [deliveryId, userId], references: [id, userId], onDelete: Cascade)
+  destination     Destination        @relation(fields: [destinationId, userId], references: [id, userId], onDelete: Cascade)
+  editSyncs       DeliveryEditSync[]
+
+  @@unique([userId, incomingMessageId, destinationId])
+  @@index([userId, sourceTelegramChannelId, sourceTelegramMessageId])
+  @@index([deliveryId])
+  @@index([destinationId])
+  @@map("message_sync_mappings")
+}
+
+model DeliveryEditSync {
+  id                             String         @id @default(cuid())
+  userId                         String         @map("user_id")
+  incomingMessageId              String         @map("incoming_message_id")
+  deliveryId                     String?        @map("delivery_id")
+  mappingId                      String?        @map("mapping_id")
+  destinationId                  String         @map("destination_id")
+  translationId                  String?        @map("translation_id")
+  editFingerprint                String         @map("edit_fingerprint")
+  editVersion                    Int            @map("edit_version")
+  sourceEditedAt                 DateTime?      @map("source_edited_at")
+  editOperation                  String?        @map("edit_operation")
+  fallbackPolicy                 String         @default("record_only") @map("fallback_policy")
+  status                         EditSyncStatus @default(PENDING)
+  attemptCount                   Int            @default(0) @map("attempt_count")
+  resultingDestinationMessageId  String?        @map("resulting_destination_message_id")
+  lastError                      String?        @map("last_error")
+  errorCode                      String?        @map("error_code")
+  syncedAt                       DateTime?      @map("synced_at")
+  createdAt                      DateTime       @default(now()) @map("created_at")
+  updatedAt                      DateTime       @updatedAt @map("updated_at")
+
+  user            User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  incomingMessage IncomingMessage     @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: NoAction)
+  delivery        Delivery?           @relation(fields: [deliveryId], references: [id], onDelete: SetNull)
+  mapping         MessageSyncMapping? @relation(fields: [mappingId], references: [id], onDelete: SetNull)
+  destination     Destination         @relation(fields: [destinationId, userId], references: [id, userId], onDelete: Cascade)
+  translation     Translation?        @relation(fields: [translationId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, incomingMessageId, destinationId, editFingerprint])
+  @@index([userId, incomingMessageId])
+  @@index([translationId, status])
+  @@index([status, createdAt])
+  @@map("delivery_edit_syncs")
+}
+
+model OutboxEvent {
+  id            String       @id @default(cuid())
+  queue         OutboxQueue
+  jobName       String       @map("job_name")
+  jobId         String       @map("job_id")
+  dedupeKey     String       @unique @map("dedupe_key")
+  aggregateType String       @map("aggregate_type")
+  aggregateId   String       @map("aggregate_id")
+  userId        String?      @map("user_id")
+  payloadJson   Json         @map("payload_json")
+  status        OutboxStatus @default(PENDING)
+  attempts      Int          @default(0)
+  maxAttempts   Int          @default(10) @map("max_attempts")
+  nextAttemptAt DateTime     @default(now()) @map("next_attempt_at")
+  lockedAt      DateTime?    @map("locked_at")
+  lockedBy      String?      @map("locked_by")
+  dispatchedAt  DateTime?    @map("dispatched_at")
+  lastError     String?      @map("last_error")
+  createdAt     DateTime     @default(now()) @map("created_at")
+  updatedAt     DateTime     @updatedAt @map("updated_at")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([status, lockedAt])
+  @@index([createdAt])
+  @@index([aggregateType, aggregateId])
+  @@index([userId])
+  @@map("outbox_events")
+}
+
+model DeadLetterJob {
+  id             String      @id @default(cuid())
+  queue          OutboxQueue
+  jobName        String      @map("job_name")
+  jobId          String      @map("job_id")
+  userId         String?     @map("user_id")
+  aggregateType  String?     @map("aggregate_type")
+  aggregateId    String?     @map("aggregate_id")
+  payloadJson    Json        @map("payload_json")
+  errorMessage   String      @map("error_message")
+  errorCode      String?     @map("error_code")
+  attemptsMade   Int         @map("attempts_made")
+  maxAttempts    Int         @map("max_attempts")
+  failedAt       DateTime    @default(now()) @map("failed_at")
+  resolvedAt     DateTime?   @map("resolved_at")
+  resolutionNote String?     @map("resolution_note")
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([queue, jobId])
+  @@index([failedAt(sort: Desc)])
+  @@index([queue, resolvedAt])
+  @@index([userId])
+  @@map("dead_letter_jobs")
+}
+
+model UserEntitlement {
+  id                              String             @id @default(cuid())
+  userId                          String             @unique @map("user_id")
+  accessState                     AccountAccessState @default(PAYMENT_REQUIRED) @map("access_state")
+  lifetimeActive                  Boolean            @default(false) @map("lifetime_active")
+  lifetimePurchasedAt             DateTime?          @map("lifetime_purchased_at")
+  lifetimePaymentOrderId          String?            @unique @map("lifetime_payment_order_id")
+  lifetimePaymentAmountCents      Int?               @map("lifetime_payment_amount_cents")
+  lifetimePaymentCurrency         String?            @map("lifetime_payment_currency")
+  lifetimePaymentProvider         PaymentProvider?   @map("lifetime_payment_provider")
+  lifetimeBonusGrantTxId          String?            @unique @map("lifetime_bonus_grant_tx_id")
+  lifetimeBonusCreditsGranted     Int                @default(0) @map("lifetime_bonus_credits_granted")
+  creditBalance                   Int                @default(0) @map("credit_balance")
+  complimentaryCreditBalance      Int                @default(0) @map("complimentary_credit_balance")
+  adminComplimentaryCreditBalance Int                @default(0) @map("admin_complimentary_credit_balance")
+  purchasedCreditBalance          Int                @default(0) @map("purchased_credit_balance")
+  reservedCreditBalance           Int                @default(0) @map("reserved_credit_balance")
+  zeroCreditNotifiedAt            DateTime?          @map("zero_credit_notified_at")
+  lastCreditAlertKey              String?            @map("last_credit_alert_key")
+  lastCreditAlertAt               DateTime?          @map("last_credit_alert_at")
+  isExempt                        Boolean            @default(false) @map("is_exempt")
+  exemptGrantedAt                 DateTime?          @map("exempt_granted_at")
+  exemptGrantedBy                 String?            @map("exempt_granted_by")
+  exemptReason                    String?            @map("exempt_reason")
+  isSuspended                     Boolean            @default(false) @map("is_suspended")
+  suspendedAt                     DateTime?          @map("suspended_at")
+  suspendedBy                     String?            @map("suspended_by")
+  suspensionReason                String?            @map("suspension_reason")
+  flaggedForReview                Boolean            @default(false) @map("flagged_for_review")
+  reviewReason                    String?            @map("review_reason")
+  reviewFlaggedAt                 DateTime?          @map("review_flagged_at")
+  createdAt                       DateTime           @default(now()) @map("created_at")
+  updatedAt                       DateTime           @updatedAt @map("updated_at")
+
+  user                 User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lifetimePaymentOrder PaymentOrder?      @relation("UserLifetimeInvoice", fields: [lifetimePaymentOrderId], references: [id], onDelete: SetNull)
+  lifetimeBonusGrantTx CreditTransaction? @relation("UserLifetimeBonusTx", fields: [lifetimeBonusGrantTxId], references: [id], onDelete: SetNull)
+
+  @@index([accessState])
+  @@index([isSuspended])
+  @@index([flaggedForReview])
+  @@map("user_entitlements")
+}
+
+model CreditPackage {
+  id           String   @id @default(cuid())
+  code         String   @unique
+  name         String
+  credits      Int
+  priceCents   Int      @map("price_cents")
+  currency     String   @default("USD")
+  isActive     Boolean  @default(true) @map("is_active")
+  displayOrder Int      @default(0) @map("display_order")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  paymentOrders PaymentOrder[]
+
+  @@index([isActive, displayOrder])
+  @@map("credit_packages")
+}
+
+model PaymentOrder {
+  id                   String             @id @default(cuid())
+  orderNumber          String             @unique @map("order_number")
+  userId               String             @map("user_id")
+  telegramUserId       String?            @map("telegram_user_id")
+  kind                 PaymentOrderKind
+  invoiceType          InvoiceType        @map("invoice_type")
+  provider             PaymentProvider    @default(HELEKET)
+  creditPackageId      String?            @map("credit_package_id")
+  packageCodeSnapshot  String?            @map("package_code_snapshot")
+  packageNameSnapshot  String?            @map("package_name_snapshot")
+  amountCents          Int                @map("amount_cents")
+  currency             String             @default("USD")
+  expectedNetwork      String?            @map("expected_network")
+  creditsToGrant       Int                @default(0) @map("credits_to_grant")
+  status               PaymentOrderStatus @default(PENDING)
+  providerInvoiceId    String?            @unique @map("provider_invoice_id")
+  paymentUrl           String?            @map("payment_url")
+  providerStatus       String?            @map("provider_status")
+  providerPaidAmount   String?            @map("provider_paid_amount")
+  providerPaidCurrency String?            @map("provider_paid_currency")
+  providerNetwork      String?            @map("provider_network")
+  providerTxHash       String?            @map("provider_tx_hash")
+  providerPayerAddress String?            @map("provider_payer_address")
+  verifiedAt           DateTime?          @map("verified_at")
+  paidAt               DateTime?          @map("paid_at")
+  settledAt            DateTime?          @map("settled_at")
+  expiredAt            DateTime?          @map("expired_at")
+  failedAt             DateTime?          @map("failed_at")
+  cancelledAt          DateTime?          @map("cancelled_at")
+  disputedAt           DateTime?          @map("disputed_at")
+  expiresAt            DateTime?          @map("expires_at")
+  requiresReview       Boolean            @default(false) @map("requires_review")
+  reviewNote           String?            @map("review_note")
+  lastWebhookEventRef  String?            @map("last_webhook_event_ref")
+  lastReconciledAt     DateTime?          @map("last_reconciled_at")
+  failureReason        String?            @map("failure_reason")
+  metadataJson         Json?              @map("metadata_json")
+  createdAt            DateTime           @default(now()) @map("created_at")
+  updatedAt            DateTime           @updatedAt @map("updated_at")
+
+  user                User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  creditPackage       CreditPackage?        @relation(fields: [creditPackageId], references: [id], onDelete: SetNull)
+  creditTransactions  CreditTransaction[]
+  webhookEvents       PaymentWebhookEvent[]
+  lifetimeEntitlement UserEntitlement?      @relation("UserLifetimeInvoice")
+  adminAuditLogs      AdminAuditLog[]
+
+  @@unique([id, userId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([telegramUserId, createdAt(sort: Desc)])
+  @@index([userId, kind, status])
+  @@index([userId, invoiceType, status])
+  @@index([status, createdAt])
+  @@index([status, expiresAt])
+  @@index([status, lastReconciledAt])
+  @@index([providerTxHash])
+  @@index([requiresReview, createdAt(sort: Desc)])
+  @@index([creditPackageId])
+  @@map("payment_orders")
+}
+
+model PaymentWebhookEvent {
+  id                String          @id @default(cuid())
+  provider          PaymentProvider @default(HELEKET)
+  eventKey          String          @unique @map("event_key")
+  paymentOrderId    String?         @map("payment_order_id")
+  providerInvoiceId String          @map("provider_invoice_id")
+  orderNumber       String          @map("order_number")
+  providerStatus    String          @map("provider_status")
+  providerTxHash    String?         @map("provider_tx_hash")
+  providerNetwork   String?         @map("provider_network")
+  amount            String
+  currency          String
+  paymentAmount     String?         @map("payment_amount")
+  paymentAmountUsd  String?         @map("payment_amount_usd")
+  isFinal           Boolean         @default(false) @map("is_final")
+  outcome           String
+  payloadJson       Json?           @map("payload_json")
+  receivedAt        DateTime        @default(now()) @map("received_at")
+
+  paymentOrder PaymentOrder? @relation(fields: [paymentOrderId], references: [id], onDelete: SetNull)
+
+  @@index([paymentOrderId, receivedAt(sort: Desc)])
+  @@index([providerInvoiceId])
+  @@index([orderNumber])
+  @@map("payment_webhook_events")
+}
+
+model AdminCreditGrant {
+  id                 String    @id @default(cuid())
+  userId             String    @map("user_id")
+  initialCredits     Int       @map("initial_credits")
+  remainingCredits   Int       @map("remaining_credits")
+  grantedBy          String    @map("granted_by")
+  reason             String
+  expiresAt          DateTime? @map("expires_at")
+  expiredAt          DateTime? @map("expired_at")
+  revokedAt          DateTime? @map("revoked_at")
+  revokedBy          String?   @map("revoked_by")
+  grantTransactionId String?   @unique @map("grant_transaction_id")
+  createdAt          DateTime  @default(now()) @map("created_at")
+  updatedAt          DateTime  @updatedAt @map("updated_at")
+
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ledgerTransactions CreditTransaction[] @relation("AdminGrantLedgerTransactions")
+
+  @@index([userId, remainingCredits, expiresAt])
+  @@index([expiresAt, expiredAt])
+  @@map("admin_credit_grants")
+}
+
+model CreditReservation {
+  id         String                  @id @default(cuid())
+  userId     String                  @map("user_id")
+  deliveryId String                  @unique @map("delivery_id")
+  amount     Int
+  status     CreditReservationStatus @default(HELD)
+  reason     String?
+  createdAt  DateTime                @default(now()) @map("created_at")
+  resolvedAt DateTime?               @map("resolved_at")
+  updatedAt  DateTime                @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@map("credit_reservations")
+}
+
+model CreditTransaction {
+  id                             String                @id @default(cuid())
+  userId                         String                @map("user_id")
+  type                           CreditTransactionType
+  category                       CreditCategory        @default(SYSTEM)
+  amount                         Int
+  balanceAfter                   Int                   @map("balance_after")
+  complimentaryBalanceAfter      Int                   @map("complimentary_balance_after")
+  adminComplimentaryBalanceAfter Int                   @default(0) @map("admin_complimentary_balance_after")
+  purchasedBalanceAfter          Int                   @map("purchased_balance_after")
+  idempotencyKey                 String                @unique @map("idempotency_key")
+  paymentOrderId                 String?               @map("payment_order_id")
+  deliveryId                     String?               @map("delivery_id")
+  adminCreditGrantId             String?               @map("admin_credit_grant_id")
+  expiresAt                      DateTime?             @map("expires_at")
+  description                    String
+  metadataJson                   Json?                 @map("metadata_json")
+  createdAt                      DateTime              @default(now()) @map("created_at")
+
+  user                        User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  paymentOrder                PaymentOrder?     @relation(fields: [paymentOrderId, userId], references: [id, userId], onDelete: NoAction)
+  adminCreditGrant            AdminCreditGrant? @relation("AdminGrantLedgerTransactions", fields: [adminCreditGrantId], references: [id], onDelete: SetNull)
+  lifetimeBonusForEntitlement UserEntitlement?  @relation("UserLifetimeBonusTx")
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, type])
+  @@index([paymentOrderId])
+  @@index([deliveryId])
+  @@index([adminCreditGrantId])
+  @@map("credit_transactions")
+}
+
+model BillingConfig {
+  id                       String   @id @default("default")
+  lifetimePriceCents       Int      @default(50000) @map("lifetime_price_cents")
+  lifetimeCurrency         String   @default("USD") @map("lifetime_currency")
+  lifetimeBonusCredits     Int      @default(2000) @map("lifetime_bonus_credits")
+  creditsPerDelivery       Int      @default(1) @map("credits_per_delivery")
+  creditsPerUsd            Int      @default(100) @map("credits_per_usd")
+  minCreditPurchaseCredits Int      @default(1000) @map("min_credit_purchase_credits")
+  minCreditPurchaseCents   Int      @default(1000) @map("min_credit_purchase_cents")
+  maxCreditPurchaseCents   Int?     @map("max_credit_purchase_cents")
+  updatedBy                String?  @map("updated_by")
+  createdAt                DateTime @default(now()) @map("created_at")
+  updatedAt                DateTime @updatedAt @map("updated_at")
+
+  @@map("billing_config")
+}
+
+model AdminAuditLog {
+  id                   String           @id @default(cuid())
+  adminTelegramUserId  String           @map("admin_telegram_user_id")
+  action               AdminAuditAction
+  targetUserId         String?          @map("target_user_id")
+  targetTelegramUserId String?          @map("target_telegram_user_id")
+  paymentOrderId       String?          @map("payment_order_id")
+  previousValueJson    Json?            @map("previous_value_json")
+  newValueJson         Json?            @map("new_value_json")
+  reason               String?
+  metadataJson         Json?            @map("metadata_json")
+  createdAt            DateTime         @default(now()) @map("created_at")
+
+  targetUser   User?         @relation(fields: [targetUserId], references: [id], onDelete: SetNull)
+  paymentOrder PaymentOrder? @relation(fields: [paymentOrderId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt(sort: Desc)])
+  @@index([adminTelegramUserId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+  @@index([targetUserId, createdAt(sort: Desc)])
+  @@index([paymentOrderId, createdAt(sort: Desc)])
+  @@map("admin_audit_logs")
+}
