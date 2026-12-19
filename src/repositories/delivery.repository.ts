@@ -1994,7 +1994,9 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
           where: { id: input.deliveryId, userId: input.userId },
           include: {
             user: { select: { status: true } },
-            incomingMessage: { select: { createdAt: true, receivedAt: true, contentPurgedAt: true } },
+            incomingMessage: {
+              select: { createdAt: true, receivedAt: true, contentPurgedAt: true },
+            },
             destination: true,
             translation: true,
             mediaItems: {

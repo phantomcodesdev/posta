@@ -705,11 +705,19 @@ describe.skipIf(!HAS_LIVE_DB)(
       expect(run1.stuckJobsExpired.creditReservationsReleased).toBeGreaterThanOrEqual(1);
 
       // 1 & 3. Fresh (<24h) incoming messages, deliveries, attempts, and translations REMAIN intact
-      expect(await prisma.incomingMessage.findUnique({ where: { id: freshMsg.id } })).not.toBeNull();
-      expect(await prisma.translation.findUnique({ where: { id: freshTranslation.id } })).not.toBeNull();
+      expect(
+        await prisma.incomingMessage.findUnique({ where: { id: freshMsg.id } }),
+      ).not.toBeNull();
+      expect(
+        await prisma.translation.findUnique({ where: { id: freshTranslation.id } }),
+      ).not.toBeNull();
       expect(await prisma.delivery.findUnique({ where: { id: freshDelivery.id } })).not.toBeNull();
-      expect(await prisma.deliveryAttempt.findUnique({ where: { id: freshAttempt.id } })).not.toBeNull();
-      expect(await prisma.incomingMessage.findUnique({ where: { id: freshPendingMsg.id } })).not.toBeNull();
+      expect(
+        await prisma.deliveryAttempt.findUnique({ where: { id: freshAttempt.id } }),
+      ).not.toBeNull();
+      expect(
+        await prisma.incomingMessage.findUnique({ where: { id: freshPendingMsg.id } }),
+      ).not.toBeNull();
       const freshPendAfter = await prisma.delivery.findUniqueOrThrow({
         where: { id: freshPendingDelivery.id },
       });
@@ -717,23 +725,39 @@ describe.skipIf(!HAS_LIVE_DB)(
 
       // 2, 4, 5, 6. >=24h incoming messages, DELIVERED/FAILED/abandoned deliveries, sub-records PERMANENTLY DELETED
       expect(await prisma.incomingMessage.findUnique({ where: { id: exact24hMsg.id } })).toBeNull();
-      expect(await prisma.translation.findUnique({ where: { id: exact24hTranslation.id } })).toBeNull();
+      expect(
+        await prisma.translation.findUnique({ where: { id: exact24hTranslation.id } }),
+      ).toBeNull();
 
       expect(await prisma.incomingMessage.findUnique({ where: { id: oldMsg.id } })).toBeNull();
       expect(await prisma.translation.findUnique({ where: { id: oldTranslation.id } })).toBeNull();
-      expect(await prisma.delivery.findUnique({ where: { id: oldDeliveredDelivery.id } })).toBeNull();
+      expect(
+        await prisma.delivery.findUnique({ where: { id: oldDeliveredDelivery.id } }),
+      ).toBeNull();
       expect(await prisma.deliveryAttempt.findUnique({ where: { id: oldAttempt.id } })).toBeNull();
-      expect(await prisma.deliveryMediaItem.findUnique({ where: { id: oldMediaItem.id } })).toBeNull();
-      expect(await prisma.messageSyncMapping.findUnique({ where: { id: oldSyncMapping.id } })).toBeNull();
-      expect(await prisma.deliveryEditSync.findUnique({ where: { id: oldEditSync.id } })).toBeNull();
-      expect(await prisma.incomingMediaGroup.findUnique({ where: { id: oldMediaGroup.id } })).toBeNull();
+      expect(
+        await prisma.deliveryMediaItem.findUnique({ where: { id: oldMediaItem.id } }),
+      ).toBeNull();
+      expect(
+        await prisma.messageSyncMapping.findUnique({ where: { id: oldSyncMapping.id } }),
+      ).toBeNull();
+      expect(
+        await prisma.deliveryEditSync.findUnique({ where: { id: oldEditSync.id } }),
+      ).toBeNull();
+      expect(
+        await prisma.incomingMediaGroup.findUnique({ where: { id: oldMediaGroup.id } }),
+      ).toBeNull();
       expect(await prisma.outboxEvent.findUnique({ where: { id: oldOutbox.id } })).toBeNull();
       expect(await prisma.deadLetterJob.findUnique({ where: { id: oldDlq.id } })).toBeNull();
 
-      expect(await prisma.incomingMessage.findUnique({ where: { id: failedOldMsg.id } })).toBeNull();
+      expect(
+        await prisma.incomingMessage.findUnique({ where: { id: failedOldMsg.id } }),
+      ).toBeNull();
       expect(await prisma.delivery.findUnique({ where: { id: failedOldDelivery.id } })).toBeNull();
 
-      expect(await prisma.incomingMessage.findUnique({ where: { id: abandonedMsg.id } })).toBeNull();
+      expect(
+        await prisma.incomingMessage.findUnique({ where: { id: abandonedMsg.id } }),
+      ).toBeNull();
       expect(await prisma.delivery.findUnique({ where: { id: abandonedDelivery.id } })).toBeNull();
 
       // Worker guard: attempting to execute a delivery whose DB record was permanently deleted fails cleanly as UnrecoverableError
@@ -760,8 +784,12 @@ describe.skipIf(!HAS_LIVE_DB)(
 
       // 8. Active in-flight DB delivery, translation & incomingMessage are PROTECTED during active execution!
       expect(await prisma.delivery.findUnique({ where: { id: activeDelivery.id } })).not.toBeNull();
-      expect(await prisma.incomingMessage.findUnique({ where: { id: activeMsg.id } })).not.toBeNull();
-      expect(await prisma.translation.findUnique({ where: { id: activeTranslation.id } })).not.toBeNull();
+      expect(
+        await prisma.incomingMessage.findUnique({ where: { id: activeMsg.id } }),
+      ).not.toBeNull();
+      expect(
+        await prisma.translation.findUnique({ where: { id: activeTranslation.id } }),
+      ).not.toBeNull();
 
       // Once the active delivery finishes (DELIVERED), the next cleanup sweep permanently deletes all 3!
       await prisma.delivery.update({
@@ -776,7 +804,9 @@ describe.skipIf(!HAS_LIVE_DB)(
       expect(runAfterActiveDone.failedDeletionCount).toBe(0);
       expect(await prisma.delivery.findUnique({ where: { id: activeDelivery.id } })).toBeNull();
       expect(await prisma.incomingMessage.findUnique({ where: { id: activeMsg.id } })).toBeNull();
-      expect(await prisma.translation.findUnique({ where: { id: activeTranslation.id } })).toBeNull();
+      expect(
+        await prisma.translation.findUnique({ where: { id: activeTranslation.id } }),
+      ).toBeNull();
 
       // 9 & 10. ALL Financial, Credit, Payment, Audit, User & Channel Config Records REMAIN 100% UNTOUCHED!
       const entitlementAfter = await prisma.userEntitlement.findUniqueOrThrow({
@@ -789,16 +819,24 @@ describe.skipIf(!HAS_LIVE_DB)(
         where: { id: abandonedReservation.id },
       });
       expect(abandonedResAfter.status).toBe(CreditReservationStatus.RELEASED);
-      expect(await prisma.paymentOrder.findUnique({ where: { id: paymentOrder.id } })).not.toBeNull();
+      expect(
+        await prisma.paymentOrder.findUnique({ where: { id: paymentOrder.id } }),
+      ).not.toBeNull();
       expect(
         await prisma.paymentWebhookEvent.findUnique({ where: { id: webhookEvent.id } }),
       ).not.toBeNull();
-      expect(await prisma.creditTransaction.findUnique({ where: { id: bonusTx.id } })).not.toBeNull();
+      expect(
+        await prisma.creditTransaction.findUnique({ where: { id: bonusTx.id } }),
+      ).not.toBeNull();
       expect(
         await prisma.creditTransaction.findUnique({ where: { id: oldDeliveryDebitTx.id } }),
       ).not.toBeNull();
-      expect(await prisma.adminCreditGrant.findUnique({ where: { id: adminGrant.id } })).not.toBeNull();
-      expect(await prisma.adminAuditLog.findUnique({ where: { id: adminAudit.id } })).not.toBeNull();
+      expect(
+        await prisma.adminCreditGrant.findUnique({ where: { id: adminGrant.id } }),
+      ).not.toBeNull();
+      expect(
+        await prisma.adminAuditLog.findUnique({ where: { id: adminAudit.id } }),
+      ).not.toBeNull();
       expect(await prisma.user.findUnique({ where: { id: user.id } })).not.toBeNull();
       expect(await prisma.userSettings.findUnique({ where: { userId: user.id } })).not.toBeNull();
       expect(await prisma.source.findUnique({ where: { id: source.id } })).not.toBeNull();
@@ -873,9 +911,13 @@ describe.skipIf(!HAS_LIVE_DB)(
         }
         expect(restartedService.getStatus().lastSuccessfulCleanupAt).not.toBeNull();
         expect(await prisma.delivery.findUnique({ where: { id: freshDelivery.id } })).toBeNull();
-        expect(await prisma.deliveryAttempt.findUnique({ where: { id: freshAttempt.id } })).toBeNull();
+        expect(
+          await prisma.deliveryAttempt.findUnique({ where: { id: freshAttempt.id } }),
+        ).toBeNull();
         expect(await prisma.incomingMessage.findUnique({ where: { id: freshMsg.id } })).toBeNull();
-        expect(await prisma.translation.findUnique({ where: { id: freshTranslation.id } })).toBeNull();
+        expect(
+          await prisma.translation.findUnique({ where: { id: freshTranslation.id } }),
+        ).toBeNull();
       } finally {
         await restartedService.stop();
       }
@@ -961,7 +1003,16 @@ describe.skipIf(!HAS_LIVE_DB)(
         targetLanguage: oldTr.targetLanguage,
         provider: oldTr.provider,
       });
-      await redis.set(trRedisKey, JSON.stringify({ translatedContent: 'cached', sourceLanguage: 'en', sameLanguageBypass: false }), 'EX', 3_600);
+      await redis.set(
+        trRedisKey,
+        JSON.stringify({
+          translatedContent: 'cached',
+          sourceLanguage: 'en',
+          sameLanguageBypass: false,
+        }),
+        'EX',
+        3_600,
+      );
       await receiptStore.save({
         deliveryId: oldDel.id,
         telegramDestinationMessageId: '7001',

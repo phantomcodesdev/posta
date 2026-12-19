@@ -900,7 +900,12 @@ export function createPipelineStageService(
 
       if (isRecordRetentionExpired(incoming)) {
         await repositories.incomingMessages
-          .updateStatusForUser(incoming.id, incoming.userId, IncomingMessageStatus.FAILED, new Date())
+          .updateStatusForUser(
+            incoming.id,
+            incoming.userId,
+            IncomingMessageStatus.FAILED,
+            new Date(),
+          )
           .catch(() => undefined);
         logger.info(
           {
@@ -1961,7 +1966,12 @@ export function createPipelineStageService(
 
       if (isRecordRetentionExpired(incoming)) {
         await repositories.incomingMessages
-          .updateStatusForUser(incoming.id, incoming.userId, IncomingMessageStatus.FAILED, new Date())
+          .updateStatusForUser(
+            incoming.id,
+            incoming.userId,
+            IncomingMessageStatus.FAILED,
+            new Date(),
+          )
           .catch(() => undefined);
         logger.info(
           {
@@ -2979,39 +2989,42 @@ export function createPipelineStageService(
 
       const sourceMessage = sourceMessageRows[0];
       if (!sourceMessage) {
-        const orphanedDeliveries = await prisma.$transaction(async (tx) => {
-          await tx.translation
-            .update({
-              where: { id: translation.id },
-              data: {
-                status: TranslationStatus.FAILED,
-                errorCode: 'RETENTION_EXPIRED',
-                errorMessage: 'Source message no longer exists (deleted after retention period)',
+        const orphanedDeliveries = await prisma
+          .$transaction(async (tx) => {
+            await tx.translation
+              .update({
+                where: { id: translation.id },
+                data: {
+                  status: TranslationStatus.FAILED,
+                  errorCode: 'RETENTION_EXPIRED',
+                  errorMessage: 'Source message no longer exists (deleted after retention period)',
+                },
+              })
+              .catch(() => undefined);
+            const pendingToCancel = await tx.delivery.findMany({
+              where: {
+                status: DeliveryStatus.PENDING,
+                OR: [
+                  { translationId: translation.id },
+                  { mediaItems: { some: { translationId: translation.id } } },
+                ],
               },
-            })
-            .catch(() => undefined);
-          const pendingToCancel = await tx.delivery.findMany({
-            where: {
-              status: DeliveryStatus.PENDING,
-              OR: [
-                { translationId: translation.id },
-                { mediaItems: { some: { translationId: translation.id } } },
-              ],
-            },
-            select: { id: true, userId: true },
-          });
-          if (pendingToCancel.length > 0) {
-            await tx.delivery.updateMany({
-              where: { id: { in: pendingToCancel.map((d) => d.id) } },
-              data: {
-                status: DeliveryStatus.CANCELLED,
-                reconciliationNote: 'Cancelled: source message was deleted after 24-hour retention period',
-                lastError: 'Source message deleted before translation completed',
-              },
+              select: { id: true, userId: true },
             });
-          }
-          return pendingToCancel;
-        }, PIPELINE_TX_OPTIONS).catch(() => []);
+            if (pendingToCancel.length > 0) {
+              await tx.delivery.updateMany({
+                where: { id: { in: pendingToCancel.map((d) => d.id) } },
+                data: {
+                  status: DeliveryStatus.CANCELLED,
+                  reconciliationNote:
+                    'Cancelled: source message was deleted after 24-hour retention period',
+                  lastError: 'Source message deleted before translation completed',
+                },
+              });
+            }
+            return pendingToCancel;
+          }, PIPELINE_TX_OPTIONS)
+          .catch(() => []);
 
         if (entitlementService && orphanedDeliveries.length > 0) {
           await Promise.all(
@@ -3058,7 +3071,8 @@ export function createPipelineStageService(
               where: { id: { in: pendingToCancel.map((d) => d.id) } },
               data: {
                 status: DeliveryStatus.CANCELLED,
-                reconciliationNote: 'Cancelled: message exceeded 24-hour content retention deadline',
+                reconciliationNote:
+                  'Cancelled: message exceeded 24-hour content retention deadline',
                 lastError: 'Expired before translation completed (24-hour retention limit)',
               },
             });
@@ -4760,7 +4774,10 @@ export function createPipelineStageService(
         };
       }
 
-      if (isRecordRetentionExpired(editSync.incomingMessage) || isRecordRetentionExpired(editSync)) {
+      if (
+        isRecordRetentionExpired(editSync.incomingMessage) ||
+        isRecordRetentionExpired(editSync)
+      ) {
         await repositories.messageSyncs.markEditSyncResultForUser({
           editSyncId: editSync.id,
           userId: data.userId,

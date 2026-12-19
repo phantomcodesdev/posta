@@ -385,9 +385,7 @@ async function readActiveBullMqJobsBestEffort(
 
 async function removeWaitingOrDelayedBullMqJobBestEffort(
   queue:
-    | QueueRegistry['deliveries']
-    | QueueRegistry['incomingPosts']
-    | QueueRegistry['translations'],
+    QueueRegistry['deliveries'] | QueueRegistry['incomingPosts'] | QueueRegistry['translations'],
   jobId: string,
 ): Promise<boolean> {
   try {
@@ -465,7 +463,10 @@ export function createMessageRetentionService(
     Math.max(100, options.intervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS),
   );
   const initialDelayMs = Math.max(0, options.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS);
-  const batchSize = Math.min(2_000, Math.max(1, Math.floor(options.batchSize ?? DEFAULT_BATCH_SIZE)));
+  const batchSize = Math.min(
+    2_000,
+    Math.max(1, Math.floor(options.batchSize ?? DEFAULT_BATCH_SIZE)),
+  );
   const maxBatchesPerRun = Math.min(
     1_000,
     Math.max(1, Math.floor(options.maxBatchesPerRun ?? DEFAULT_MAX_BATCHES_PER_RUN)),
@@ -1401,10 +1402,7 @@ export function createMessageRetentionService(
               const newlyProtectedTranslations: string[] = [];
 
               for (const candidate of translationCandidates) {
-                if (
-                  candidate.hasActiveReference ||
-                  activeBullMq.translationIds.has(candidate.id)
-                ) {
+                if (candidate.hasActiveReference || activeBullMq.translationIds.has(candidate.id)) {
                   newlyProtectedTranslations.push(candidate.id);
                 } else {
                   eligibleTranslations.push(candidate);
@@ -1609,8 +1607,7 @@ export function createMessageRetentionService(
               break;
             }
 
-            expiredRecordsFound +=
-              batchOutcome.fetchedTranslations + batchOutcome.fetchedIncoming;
+            expiredRecordsFound += batchOutcome.fetchedTranslations + batchOutcome.fetchedIncoming;
             translationsDeleted += batchOutcome.deletedTranslationRows.length;
             incomingMessagesDeleted += batchOutcome.deletedIncoming;
             incomingMessagesPurged += batchOutcome.purgedIncoming;
@@ -1770,7 +1767,10 @@ export function createMessageRetentionService(
             const policyRetention = resolveQueueRetentionMs(queueName);
             const completedRetentionMs = Math.min(
               STRICT_MESSAGE_RETENTION_MS,
-              Math.max(1_000, options.completedJobRetentionMs ?? policyRetention.completedRetentionMs),
+              Math.max(
+                1_000,
+                options.completedJobRetentionMs ?? policyRetention.completedRetentionMs,
+              ),
             );
             const failedRetentionMs = Math.min(
               STRICT_MESSAGE_RETENTION_MS,
@@ -1778,7 +1778,11 @@ export function createMessageRetentionService(
             );
 
             const wallNowMs = Date.now();
-            const completedGraceMs = computeBullMqCleanGraceMs(now, completedRetentionMs, wallNowMs);
+            const completedGraceMs = computeBullMqCleanGraceMs(
+              now,
+              completedRetentionMs,
+              wallNowMs,
+            );
             const failedGraceMs = computeBullMqCleanGraceMs(now, failedRetentionMs, wallNowMs);
             const abandonedGraceMs = computeBullMqCleanGraceMs(
               now,

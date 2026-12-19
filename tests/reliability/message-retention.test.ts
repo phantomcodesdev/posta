@@ -176,9 +176,9 @@ describe('Comprehensive 24-Hour Database & Redis Cleanup System (Unit)', () => {
     ).toThrow(ConfigValidationError);
 
     // Rejects translation cache TTL longer than 24 hours
-    expect(() =>
-      parseEnv({ ...baseEnv, TRANSLATION_CACHE_TTL_SECONDS: String(86_401) }),
-    ).toThrow(ConfigValidationError);
+    expect(() => parseEnv({ ...baseEnv, TRANSLATION_CACHE_TTL_SECONDS: String(86_401) })).toThrow(
+      ConfigValidationError,
+    );
 
     // Every BullMQ queue enforces <= 24h removeOnComplete & removeOnFail retention with bounded counts
     for (const queueName of Object.values(QUEUE_NAMES)) {
@@ -656,7 +656,8 @@ describe('Comprehensive 24-Hour Database & Redis Cleanup System (Unit)', () => {
       envSource: {
         NODE_ENV: 'production',
         PROCESS_ROLE: 'worker',
-        DATABASE_URL: 'postgresql://user:secretpass@ep-prod.aws.neon.tech/posta?sslmode=verify-full',
+        DATABASE_URL:
+          'postgresql://user:secretpass@ep-prod.aws.neon.tech/posta?sslmode=verify-full',
         REDIS_URL: 'rediss://default:strongredispass@redis.example.com:6379',
         BOT_TOKEN: '123456789:RealProductionBotTokenValue_AbCdEfGhIj',
       },
@@ -695,7 +696,8 @@ describe('Comprehensive 24-Hour Database & Redis Cleanup System (Unit)', () => {
       envSource: {
         NODE_ENV: 'production',
         PROCESS_ROLE: 'all',
-        DATABASE_URL: 'postgresql://user:secretpass@ep-prod.aws.neon.tech/posta?sslmode=verify-full',
+        DATABASE_URL:
+          'postgresql://user:secretpass@ep-prod.aws.neon.tech/posta?sslmode=verify-full',
         REDIS_URL: 'rediss://default:strongredispass@redis.example.com:6379',
         BOT_TOKEN: '123456789:RealProductionBotTokenValue_AbCdEfGhIj',
         WEBHOOK_DOMAIN: 'https://bot.example.com',
@@ -718,7 +720,8 @@ describe('Comprehensive 24-Hour Database & Redis Cleanup System (Unit)', () => {
       envSource: {
         NODE_ENV: 'production',
         PROCESS_ROLE: 'receiver',
-        DATABASE_URL: 'postgresql://user:secretpass@ep-prod.aws.neon.tech/posta?sslmode=verify-full',
+        DATABASE_URL:
+          'postgresql://user:secretpass@ep-prod.aws.neon.tech/posta?sslmode=verify-full',
         REDIS_URL: 'rediss://default:strongredispass@redis.example.com:6379',
         BOT_TOKEN: '123456789:RealProductionBotTokenValue_AbCdEfGhIj',
         WEBHOOK_DOMAIN: 'https://bot.example.com',
