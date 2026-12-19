@@ -1,11 +1,17 @@
 import { randomUUID } from 'node:crypto';
+import type { Queue } from 'bullmq';
 import type { Logger } from 'pino';
 import type { TempMediaManager } from '../distribution/media-temp-storage.js';
 import type { Prisma, PrismaClient } from '../generated/prisma/client.js';
 import type { RedisConnectionManager } from '../queue/connection.js';
 import {
+  MAX_QUEUE_EVENT_STREAM_LENGTH,
+  QUEUE_NAMES,
   buildDeliveryJobId,
+  buildEditSyncJobId,
   buildIncomingPostJobId,
+  resolveQueueRetentionMs,
+  type QueueName,
   type QueueRegistry,
 } from '../queue/index.js';
 import type { EntitlementService } from '../services/billing/entitlement.service.js';
@@ -15,7 +21,8 @@ import { sanitizeErrorForLog } from '../utils/redact.js';
 import type { OperationalAlertMonitor } from './alert-monitor.js';
 
 /**
- * Strict 24-hour UTC maximum retention period for temporary message content.
+ * Strict 24-hour UTC maximum retention period for operational incoming messages,
+ * delivery records, and temporary processing data.
  * Never extended silently to 48 or 72 hours.
  */
 export const STRICT_MESSAGE_RETENTION_HOURS = 24;
@@ -32,7 +39,13 @@ const DEFAULT_ACTIVE_JOB_LEASE_MS = 2 * 60 * 1_000; // 2 minutes
 const DEFAULT_FAILURE_ALERT_THRESHOLD = 3;
 const DEFAULT_LOCK_KEY = 'posta:message-retention:lock';
 const DEFAULT_TRANSLATION_CACHE_PREFIX = 'posta:translation-cache:';
-const PG_FALLBACK_LOCK_NAMESPACE = 'posta:message-retention-cleanup';
+const DEFAULT_DELIVERY_RECEIPT_PREFIX = 'posta:delivery-receipt:';
+export const DEFAULT_PG_ADVISORY_LOCK_NAMESPACE = 'posta:message-retention-cleanup';
+const DEFAULT_BULLMQ_CLEAN_LIMIT_PER_STATE = 2_000;
+const CLEANUP_TX_OPTIONS = {
+  maxWait: 10_000,
+  timeout: 25_000,
+} as const;
 
 const REDIS_UNLOCK_LUA = `
 if redis.call("GET", KEYS[1]) == ARGV[1] then
@@ -64,6 +77,20 @@ export function isMessageContentExpired(createdAt: Date, now: Date = new Date())
   return createdAt.getTime() <= now.getTime() - STRICT_MESSAGE_RETENTION_MS;
 }
 
+/**
+ * Computes the BullMQ `queue.clean(grace, limit, state)` grace parameter so that
+ * BullMQ cleans jobs with timestamp <= `now.getTime() - retentionMs`.
+ * Works identically in production (`now = new Date()`) and under controllable test clocks.
+ */
+export function computeBullMqCleanGraceMs(
+  now: Date,
+  retentionMs: number,
+  wallClockMs: number = Date.now(),
+): number {
+  const cutoffMs = now.getTime() - Math.max(0, retentionMs);
+  return wallClockMs - cutoffMs;
+}
+
 export interface RetentionDistributedLock {
   acquire(ttlMs: number): Promise<string | null>;
   renew(token: string, ttlMs: number): Promise<boolean>;
@@ -72,18 +99,32 @@ export interface RetentionDistributedLock {
 
 export interface ActiveQueueJobSnapshot {
   readonly incomingMessageIds: ReadonlySet<string>;
+  readonly incomingMediaGroupIds: ReadonlySet<string>;
   readonly translationIds: ReadonlySet<string>;
   readonly deliveryIds: ReadonlySet<string>;
+  readonly editSyncIds: ReadonlySet<string>;
 }
 
 export interface MessageRetentionCleanupBreakdown {
+  readonly incomingMessagesDeleted: number;
   readonly incomingMessagesPurged: number;
+  readonly deliveriesDeleted: number;
+  readonly deliveryAttemptsDeleted: number;
+  readonly deliveryMediaItemsDeleted: number;
+  readonly messageSyncMappingsDeleted: number;
+  readonly deliveryEditSyncsDeleted: number;
   readonly translationsDeleted: number;
   readonly outboxEventsDeleted: number;
   readonly deadLetterJobsDeleted: number;
   readonly incomingMediaGroupsDeleted: number;
+  readonly temporaryRecordsDeleted: number;
   readonly tempMediaFilesDeleted: number;
   readonly redisTranslationKeysDeleted: number;
+  readonly redisDeliveryReceiptsDeleted: number;
+  readonly redisCompletedJobsRemoved: number;
+  readonly redisFailedJobsRemoved: number;
+  readonly redisAbandonedJobsRemoved: number;
+  readonly redisJobsRemoved: number;
 }
 
 export interface StuckJobsExpiredSummary {
@@ -103,6 +144,10 @@ export interface MessageRetentionCleanupResult {
   readonly skippedDueToLock: boolean;
   readonly expiredRecordsFound: number;
   readonly recordsDeleted: number;
+  readonly incomingMessagesDeleted: number;
+  readonly deliveriesDeleted: number;
+  readonly temporaryRecordsDeleted: number;
+  readonly redisJobsRemoved: number;
   readonly failedDeletionCount: number;
   readonly activeProtectedCount: number;
   readonly breakdown: MessageRetentionCleanupBreakdown;
@@ -145,6 +190,7 @@ export interface CreateMessageRetentionServiceOptions {
   readonly redisManager?: RedisConnectionManager;
   readonly distributedLock?: RetentionDistributedLock;
   readonly lockKey?: string;
+  readonly pgLockNamespace?: string;
   readonly lockTtlMs?: number;
   readonly queueRegistry?: QueueRegistry;
   readonly entitlementService?: Pick<
@@ -157,6 +203,10 @@ export interface CreateMessageRetentionServiceOptions {
     'recordRetentionCleanupOutcome' | 'evaluateOnce'
   >;
   readonly translationCachePrefix?: string;
+  readonly deliveryReceiptPrefix?: string;
+  readonly completedJobRetentionMs?: number;
+  readonly failedJobRetentionMs?: number;
+  readonly bullmqCleanLimitPerState?: number;
   readonly enabled?: boolean;
   readonly intervalMs?: number;
   readonly initialDelayMs?: number;
@@ -214,13 +264,25 @@ export function createRedisRetentionLock(options: {
 
 function emptyBreakdown(): MessageRetentionCleanupBreakdown {
   return {
+    incomingMessagesDeleted: 0,
     incomingMessagesPurged: 0,
+    deliveriesDeleted: 0,
+    deliveryAttemptsDeleted: 0,
+    deliveryMediaItemsDeleted: 0,
+    messageSyncMappingsDeleted: 0,
+    deliveryEditSyncsDeleted: 0,
     translationsDeleted: 0,
     outboxEventsDeleted: 0,
     deadLetterJobsDeleted: 0,
     incomingMediaGroupsDeleted: 0,
+    temporaryRecordsDeleted: 0,
     tempMediaFilesDeleted: 0,
     redisTranslationKeysDeleted: 0,
+    redisDeliveryReceiptsDeleted: 0,
+    redisCompletedJobsRemoved: 0,
+    redisFailedJobsRemoved: 0,
+    redisAbandonedJobsRemoved: 0,
+    redisJobsRemoved: 0,
   };
 }
 
@@ -241,11 +303,19 @@ async function readActiveBullMqJobsBestEffort(
   logger: Logger,
 ): Promise<ActiveQueueJobSnapshot> {
   const incomingMessageIds = new Set<string>();
+  const incomingMediaGroupIds = new Set<string>();
   const translationIds = new Set<string>();
   const deliveryIds = new Set<string>();
+  const editSyncIds = new Set<string>();
 
   if (!queueRegistry) {
-    return { incomingMessageIds, translationIds, deliveryIds };
+    return {
+      incomingMessageIds,
+      incomingMediaGroupIds,
+      translationIds,
+      deliveryIds,
+      editSyncIds,
+    };
   }
 
   try {
@@ -260,10 +330,16 @@ async function readActiveBullMqJobsBestEffort(
       if (job.data.incomingPostId) {
         incomingMessageIds.add(job.data.incomingPostId);
       }
+      if (job.data.incomingMediaGroupId) {
+        incomingMediaGroupIds.add(job.data.incomingMediaGroupId);
+      }
     }
     for (const job of distActive) {
       if (job.data.incomingPostId) {
         incomingMessageIds.add(job.data.incomingPostId);
+      }
+      if (job.data.incomingMediaGroupId) {
+        incomingMediaGroupIds.add(job.data.incomingMediaGroupId);
       }
     }
     for (const job of transActive) {
@@ -278,11 +354,17 @@ async function readActiveBullMqJobsBestEffort(
       if (job.data.incomingPostId) {
         incomingMessageIds.add(job.data.incomingPostId);
       }
+      if (job.data.incomingMediaGroupId) {
+        incomingMediaGroupIds.add(job.data.incomingMediaGroupId);
+      }
       if (job.data.translationId) {
         translationIds.add(job.data.translationId);
       }
       if (job.data.deliveryRecordId) {
         deliveryIds.add(job.data.deliveryRecordId);
+      }
+      if (job.data.editSyncRecordId) {
+        editSyncIds.add(job.data.editSyncRecordId);
       }
     }
   } catch (error) {
@@ -292,7 +374,13 @@ async function readActiveBullMqJobsBestEffort(
     );
   }
 
-  return { incomingMessageIds, translationIds, deliveryIds };
+  return {
+    incomingMessageIds,
+    incomingMediaGroupIds,
+    translationIds,
+    deliveryIds,
+    editSyncIds,
+  };
 }
 
 async function removeWaitingOrDelayedBullMqJobBestEffort(
@@ -318,30 +406,45 @@ async function removeWaitingOrDelayedBullMqJobBestEffort(
   }
 }
 
-async function acquirePgBatchLock(tx: Prisma.TransactionClient): Promise<boolean> {
+async function acquirePgBatchLock(
+  tx: Prisma.TransactionClient,
+  lockNamespace: string,
+): Promise<boolean> {
   const rows = await tx.$queryRaw<Array<{ readonly acquired: boolean }>>`
-    SELECT pg_try_advisory_xact_lock(hashtext(${PG_FALLBACK_LOCK_NAMESPACE})) AS acquired
+    SELECT pg_try_advisory_xact_lock(hashtext(${lockNamespace})) AS acquired
   `;
   return Boolean(rows[0]?.acquired);
 }
 
 /**
- * Automated 24-Hour UTC Message Content Data-Retention Service.
+ * Comprehensive Automated 24-Hour UTC Database & Redis Cleanup Service.
  *
- * Permanently deletes temporary message content (`IncomingMessage` text/captions/payloadJson/file_id
- * metadata, `Translation` rows + Redis cache entries, `OutboxEvent`, `DeadLetterJob`, completed
- * `IncomingMediaGroup` rows, and stale local temp media files) once content reaches 24 hours old,
- * while strictly preserving all user/channel configs, financial/billing/credit records, admin audit
- * logs, delivery history metadata, and source-to-destination `MessageSyncMapping` records.
+ * Permanently deletes all eligible operational records older than 24 hours (`createdAt <= UTC now - 24h`)
+ * across PostgreSQL and Redis/BullMQ:
+ * - Incoming messages (`IncomingMessage`, `IncomingMediaGroup`)
+ * - Delivery & per-destination processing records (`Delivery`, `DeliveryAttempt`, `DeliveryMediaItem`,
+ *   `MessageSyncMapping`, `DeliveryEditSync`)
+ * - Temporary processing & translation records (`Translation`, `OutboxEvent`, `DeadLetterJob`)
+ * - Temporary Redis data (expired completed/failed/abandoned BullMQ jobs, translation cache keys,
+ *   delivery receipt keys, trimmed event streams) and stale local temp media files.
+ *
+ * Strictly preserves all business, configuration, financial, and security data:
+ * - `User`, `UserSettings`, `Source`, `Destination`
+ * - `UserEntitlement`, `CreditPackage`, `PaymentOrder`, `PaymentWebhookEvent`,
+ *   `AdminCreditGrant`, `CreditReservation`, `CreditTransaction`, `BillingConfig`
+ * - `AdminAuditLog`
  *
  * Guarantees:
- * - Strict 24-hour UTC cutoff (never silently extended to 48h or 72h).
+ * - Strict 24-hour UTC cutoff (`created_at <= now - 24h`).
  * - Runs automatically at least once every hour (and shortly after restart) even when idle.
- * - Controlled batches + indexed queries + `FOR UPDATE SKIP LOCKED` (never loads full DB in RAM).
- * - Multi-replica coordination via Redis `SET NX PX` + Lua lock with PostgreSQL advisory fallback.
- * - Active-job protection + explicit max processing deadline expiration for stuck/abandoned jobs.
- * - Privacy-safe structured logging (never logs message text/captions/payloads) + failure alerting.
- * - Never triggers Telegram message deletion in source or destination channels.
+ * - Controlled batches + indexed `created_at` queries + `FOR UPDATE SKIP LOCKED` grouped into
+ *   minimal round-trip Prisma transactions (safe for remote Neon PostgreSQL + PgBouncer).
+ * - Dual multi-replica coordination: Redis `SET NX PX` + Lua lock AND PostgreSQL transaction
+ *   advisory lock (`pg_try_advisory_xact_lock`, safe with PgBouncer transaction pooling).
+ * - Active-job protection + explicit max processing deadline expiration for stuck/abandoned jobs
+ *   (releasing held credit reservations cleanly before deleting expired deliveries).
+ * - Privacy-safe structured logging (never logs message contents) + Railway-visible failure alerting.
+ * - Never deletes messages from actual Telegram channels or groups.
  */
 export function createMessageRetentionService(
   options: CreateMessageRetentionServiceOptions,
@@ -381,6 +484,16 @@ export function createMessageRetentionService(
     options.failureAlertThreshold ?? DEFAULT_FAILURE_ALERT_THRESHOLD,
   );
   const translationCachePrefix = options.translationCachePrefix ?? DEFAULT_TRANSLATION_CACHE_PREFIX;
+  const deliveryReceiptPrefix = options.deliveryReceiptPrefix ?? DEFAULT_DELIVERY_RECEIPT_PREFIX;
+  const bullmqCleanLimitPerState = Math.min(
+    10_000,
+    Math.max(
+      10,
+      Math.floor(options.bullmqCleanLimitPerState ?? DEFAULT_BULLMQ_CLEAN_LIMIT_PER_STATE),
+    ),
+  );
+  const pgLockNamespace =
+    options.pgLockNamespace ?? options.lockKey ?? DEFAULT_PG_ADVISORY_LOCK_NAMESPACE;
   const nowFn = options.now ?? (() => new Date());
 
   const distributedLock: RetentionDistributedLock | undefined =
@@ -423,8 +536,7 @@ export function createMessageRetentionService(
     );
     try {
       const redis = redisManager.getQueueConnection();
-      const removed = await redis.del(...keys);
-      return removed;
+      return await redis.del(...keys);
     } catch (error) {
       logger.debug(
         {
@@ -433,6 +545,30 @@ export function createMessageRetentionService(
           err: sanitizeErrorForLog(error),
         },
         'Non-fatal error clearing expired translation keys from Redis cache',
+      );
+      return 0;
+    }
+  };
+
+  const deleteRedisDeliveryReceiptsBestEffort = async (
+    deletedDeliveryIds: readonly string[],
+  ): Promise<number> => {
+    if (!redisManager || deletedDeliveryIds.length === 0) {
+      return 0;
+    }
+
+    const keys = deletedDeliveryIds.map((deliveryId) => `${deliveryReceiptPrefix}${deliveryId}`);
+    try {
+      const redis = redisManager.getQueueConnection();
+      return await redis.del(...keys);
+    } catch (error) {
+      logger.debug(
+        {
+          component: 'message-retention',
+          keyCount: keys.length,
+          err: sanitizeErrorForLog(error),
+        },
+        'Non-fatal error clearing expired delivery receipt keys from Redis',
       );
       return 0;
     }
@@ -450,7 +586,6 @@ export function createMessageRetentionService(
     const retentionCutoffAt = retentionCutoff.toISOString();
 
     let lockToken: string | null = null;
-    let usePgFallbackLock = false;
 
     if (distributedLock) {
       try {
@@ -464,6 +599,10 @@ export function createMessageRetentionService(
             skippedDueToLock: true,
             expiredRecordsFound: 0,
             recordsDeleted: 0,
+            incomingMessagesDeleted: 0,
+            deliveriesDeleted: 0,
+            temporaryRecordsDeleted: 0,
+            redisJobsRemoved: 0,
             failedDeletionCount: 0,
             activeProtectedCount: 0,
             breakdown: emptyBreakdown(),
@@ -483,17 +622,14 @@ export function createMessageRetentionService(
           return skippedResult;
         }
       } catch (lockError) {
-        usePgFallbackLock = true;
         logger.warn(
           {
             component: 'message-retention',
             err: sanitizeErrorForLog(lockError),
           },
-          'Redis distributed lock unavailable for retention cleanup; falling back to PostgreSQL transaction advisory lock',
+          'Redis distributed lock unavailable for retention cleanup; relying on PostgreSQL transaction advisory lock',
         );
       }
-    } else {
-      usePgFallbackLock = true;
     }
 
     const renewLockBestEffort = async (): Promise<void> => {
@@ -507,13 +643,23 @@ export function createMessageRetentionService(
     let activeProtectedCount = 0;
     let skippedDueToPgLock = false;
 
+    let incomingMessagesDeleted = 0;
     let incomingMessagesPurged = 0;
+    let deliveriesDeleted = 0;
+    let deliveryAttemptsDeleted = 0;
+    let deliveryMediaItemsDeleted = 0;
+    let messageSyncMappingsDeleted = 0;
+    let deliveryEditSyncsDeleted = 0;
     let translationsDeleted = 0;
     let outboxEventsDeleted = 0;
     let deadLetterJobsDeleted = 0;
     let incomingMediaGroupsDeleted = 0;
     let tempMediaFilesDeleted = 0;
     let redisTranslationKeysDeleted = 0;
+    let redisDeliveryReceiptsDeleted = 0;
+    let redisCompletedJobsRemoved = 0;
+    let redisFailedJobsRemoved = 0;
+    let redisAbandonedJobsRemoved = 0;
 
     let deliveriesCancelled = 0;
     let deliveriesMarkedUncertain = 0;
@@ -532,27 +678,33 @@ export function createMessageRetentionService(
       logger.error(
         {
           component: 'message-retention',
+          event: 'retention_cleanup_phase_failed',
           phase,
           executedAt,
           retentionCutoffAt,
           err: sanitized,
         },
-        'Message retention cleanup phase failed; will retry on next scheduled run',
+        '24-hour database retention cleanup phase failed; will retry on next scheduled run',
       );
     };
 
     try {
       const activeBullMq = await readActiveBullMqJobsBestEffort(queueRegistry, logger);
+      const activeIncomingList = [...activeBullMq.incomingMessageIds];
+      const activeMediaGroupList = [...activeBullMq.incomingMediaGroupIds];
+      const activeDeliveryList = [...activeBullMq.deliveryIds];
+      const activeEditSyncList = [...activeBullMq.editSyncIds];
 
       // -----------------------------------------------------------------------
-      // Phase 1: Expire & cancel stuck/abandoned non-terminal jobs past deadline
-      // so expired message content can never be retained indefinitely.
+      // Batch Group 1: Expire & cancel stuck/abandoned non-terminal jobs past
+      // deadline/24h cutoff in one bounded transaction per batch.
+      // Releases held credit reservations cleanly before expired deliveries are deleted.
       // -----------------------------------------------------------------------
       try {
         for (let batch = 0; batch < maxBatchesPerRun; batch += 1) {
           await renewLockBestEffort();
           const txResult = await prisma.$transaction(async (tx) => {
-            if (usePgFallbackLock && !(await acquirePgBatchLock(tx))) {
+            if (!(await acquirePgBatchLock(tx, pgLockNamespace))) {
               return { lockedOut: true as const };
             }
 
@@ -572,18 +724,26 @@ export function createMessageRetentionService(
               FROM deliveries d
               INNER JOIN incoming_messages im
                 ON im.id = d.incoming_message_id AND im.user_id = d.user_id
-              WHERE im.received_at <= ${retentionCutoff}
-                AND d.status IN (
+              WHERE d.status IN (
                   'PENDING'::"DeliveryStatus",
                   'QUEUED'::"DeliveryStatus",
                   'RETRYING'::"DeliveryStatus",
                   'DELIVERING'::"DeliveryStatus"
+                )
+                AND (
+                  d.created_at <= ${retentionCutoff}
+                  OR im.created_at <= ${retentionCutoff}
+                  OR (
+                    d.created_at <= ${maxDeadlineCutoff}
+                    AND d.updated_at <= ${activeLeaseCutoff}
+                  )
                 )
                 AND NOT (
                   d.status = 'DELIVERING'::"DeliveryStatus"
                   AND d.claimed_at IS NOT NULL
                   AND d.claimed_at > ${activeLeaseCutoff}
                 )
+                AND NOT (d.id = ANY(${activeDeliveryList}::text[]))
               ORDER BY d.created_at ASC
               LIMIT ${batchSize}
               FOR UPDATE OF d SKIP LOCKED
@@ -593,9 +753,6 @@ export function createMessageRetentionService(
             const uncertain: Array<{ readonly id: string; readonly userId: string }> = [];
 
             for (const row of stuckDeliveries) {
-              if (activeBullMq.deliveryIds.has(row.id)) {
-                continue;
-              }
               if (row.status === 'DELIVERING' && row.externalSendStartedAt !== null) {
                 uncertain.push({ id: row.id, userId: row.userId });
               } else {
@@ -609,7 +766,7 @@ export function createMessageRetentionService(
                 UPDATE deliveries
                 SET status = 'CANCELLED'::"DeliveryStatus",
                     attempt_token = NULL,
-                    reconciliation_note = 'Cancelled: message exceeded 24-hour content retention deadline',
+                    reconciliation_note = 'Cancelled: delivery exceeded processing deadline or 24-hour retention limit',
                     last_error = COALESCE(last_error, 'Expired before delivery completed (24-hour retention limit)'),
                     updated_at = ${now}
                 WHERE id = ANY(${ids}::text[])
@@ -627,7 +784,7 @@ export function createMessageRetentionService(
               await tx.$executeRaw`
                 UPDATE deliveries
                 SET status = 'UNCERTAIN'::"DeliveryStatus",
-                    reconciliation_note = 'Marked UNCERTAIN: post-send delivery stalled past 24-hour content retention deadline',
+                    reconciliation_note = 'Marked UNCERTAIN: post-send delivery stalled past processing deadline or 24-hour retention limit',
                     last_error = COALESCE(last_error, 'Post-send delivery stalled past 24-hour retention deadline'),
                     updated_at = ${now}
                 WHERE id = ANY(${ids}::text[])
@@ -635,13 +792,115 @@ export function createMessageRetentionService(
               `;
             }
 
+            const expiredOtherRows = await tx.$queryRaw<
+              Array<{
+                readonly editIds: string[];
+                readonly groupCount: number;
+                readonly incomingIds: string[];
+              }>
+            >`
+              WITH edit_victims AS (
+                SELECT id
+                FROM delivery_edit_syncs
+                WHERE status IN (
+                  'PENDING'::"EditSyncStatus",
+                  'QUEUED'::"EditSyncStatus",
+                  'RETRYING'::"EditSyncStatus",
+                  'SYNCING'::"EditSyncStatus"
+                )
+                  AND (
+                    created_at <= ${retentionCutoff}
+                    OR (created_at <= ${maxDeadlineCutoff} AND updated_at <= ${activeLeaseCutoff})
+                  )
+                  AND NOT (
+                    status = 'SYNCING'::"EditSyncStatus"
+                    AND updated_at > ${activeLeaseCutoff}
+                  )
+                  AND NOT (id = ANY(${activeEditSyncList}::text[]))
+                ORDER BY created_at ASC
+                LIMIT ${batchSize}
+                FOR UPDATE SKIP LOCKED
+              ),
+              expired_edits AS (
+                UPDATE delivery_edit_syncs
+                SET status = 'FAILED'::"EditSyncStatus",
+                    error_code = 'RETENTION_EXPIRED',
+                    last_error = COALESCE(last_error, 'Expired: edit sync exceeded maximum processing deadline'),
+                    updated_at = ${now}
+                WHERE id IN (SELECT id FROM edit_victims)
+                RETURNING id
+              ),
+              group_victims AS (
+                SELECT id
+                FROM incoming_media_groups
+                WHERE status IN (
+                  'COLLECTING'::"MediaGroupStatus",
+                  'PROCESSING'::"MediaGroupStatus"
+                )
+                  AND (
+                    created_at <= ${retentionCutoff}
+                    OR (created_at <= ${maxDeadlineCutoff} AND updated_at <= ${activeLeaseCutoff})
+                  )
+                  AND NOT (id = ANY(${activeMediaGroupList}::text[]))
+                ORDER BY created_at ASC
+                LIMIT ${batchSize}
+                FOR UPDATE SKIP LOCKED
+              ),
+              expired_groups AS (
+                UPDATE incoming_media_groups
+                SET status = 'FAILED'::"MediaGroupStatus",
+                    processed_at = COALESCE(processed_at, ${now}),
+                    updated_at = ${now}
+                WHERE id IN (SELECT id FROM group_victims)
+                RETURNING id
+              ),
+              incoming_victims AS (
+                SELECT id
+                FROM incoming_messages
+                WHERE status IN (
+                    'RECEIVED'::"IncomingMessageStatus",
+                    'QUEUED'::"IncomingMessageStatus",
+                    'PROCESSING'::"IncomingMessageStatus"
+                  )
+                  AND (
+                    created_at <= ${retentionCutoff}
+                    OR (created_at <= ${maxDeadlineCutoff} AND updated_at <= ${activeLeaseCutoff})
+                  )
+                  AND NOT (
+                    status = 'PROCESSING'::"IncomingMessageStatus"
+                    AND updated_at > ${activeLeaseCutoff}
+                  )
+                  AND NOT (id = ANY(${activeIncomingList}::text[]))
+                ORDER BY created_at ASC
+                LIMIT ${batchSize}
+                FOR UPDATE SKIP LOCKED
+              ),
+              expired_incoming AS (
+                UPDATE incoming_messages
+                SET status = 'FAILED'::"IncomingMessageStatus",
+                    processed_at = COALESCE(processed_at, ${now}),
+                    updated_at = ${now}
+                WHERE id IN (SELECT id FROM incoming_victims)
+                RETURNING id
+              )
+              SELECT
+                COALESCE((SELECT array_agg(id) FROM expired_edits), ARRAY[]::text[]) AS "editIds",
+                (SELECT COUNT(*)::int FROM expired_groups) AS "groupCount",
+                COALESCE((SELECT array_agg(id) FROM expired_incoming), ARRAY[]::text[]) AS "incomingIds"
+            `;
+
+            const otherSummary = expiredOtherRows[0];
+
             return {
               lockedOut: false as const,
-              fetched: stuckDeliveries.length,
+              fetchedDeliveries: stuckDeliveries.length,
               cancellable,
               uncertain,
+              editIds: otherSummary?.editIds ?? [],
+              groups: otherSummary?.groupCount ?? 0,
+              incomingIds: otherSummary?.incomingIds ?? [],
             };
-          });
+          }, CLEANUP_TX_OPTIONS);
 
           if (txResult.lockedOut) {
             skippedDueToPgLock = true;
@@ -650,6 +909,9 @@ export function createMessageRetentionService(
 
           deliveriesCancelled += txResult.cancellable.length;
           deliveriesMarkedUncertain += txResult.uncertain.length;
+          editSyncsFailed += txResult.editIds.length;
+          mediaGroupsFailed += txResult.groups;
+          incomingMessagesFailed += txResult.incomingIds.length;
 
           // Release held credit reservations cleanly outside the batch lock transaction.
           if (entitlementService && txResult.cancellable.length > 0) {
@@ -689,7 +951,7 @@ export function createMessageRetentionService(
             }
           }
 
-          if (queueRegistry && txResult.cancellable.length > 0) {
+          if (queueRegistry) {
             for (const entry of txResult.cancellable) {
               if (
                 await removeWaitingOrDelayedBullMqJobBestEffort(
@@ -700,138 +962,35 @@ export function createMessageRetentionService(
                 bullmqJobsRemoved += 1;
               }
             }
+            for (const editSyncId of txResult.editIds) {
+              if (
+                await removeWaitingOrDelayedBullMqJobBestEffort(
+                  queueRegistry.deliveries,
+                  buildEditSyncJobId(editSyncId),
+                )
+              ) {
+                bullmqJobsRemoved += 1;
+              }
+            }
+            for (const id of txResult.incomingIds) {
+              if (
+                await removeWaitingOrDelayedBullMqJobBestEffort(
+                  queueRegistry.incomingPosts,
+                  buildIncomingPostJobId(id),
+                )
+              ) {
+                bullmqJobsRemoved += 1;
+              }
+            }
           }
 
-          if (txResult.fetched < batchSize) {
+          if (
+            txResult.fetchedDeliveries < batchSize &&
+            txResult.editIds.length < batchSize &&
+            txResult.groups < batchSize &&
+            txResult.incomingIds.length < batchSize
+          ) {
             break;
-          }
-        }
-
-        // Expire stuck/abandoned edit syncs, media groups, and incoming messages past deadline.
-        if (!skippedDueToPgLock) {
-          for (let batch = 0; batch < maxBatchesPerRun; batch += 1) {
-            await renewLockBestEffort();
-            const activeIncomingList = [...activeBullMq.incomingMessageIds];
-            const expiredBatch = await prisma.$transaction(async (tx) => {
-              if (usePgFallbackLock && !(await acquirePgBatchLock(tx))) {
-                return { lockedOut: true as const };
-              }
-
-              const expiredEdits = await tx.$queryRaw<Array<{ readonly id: string }>>`
-                WITH victims AS (
-                  SELECT id
-                  FROM delivery_edit_syncs
-                  WHERE status IN (
-                    'PENDING'::"EditSyncStatus",
-                    'QUEUED'::"EditSyncStatus",
-                    'RETRYING'::"EditSyncStatus",
-                    'SYNCING'::"EditSyncStatus"
-                  )
-                    AND created_at <= ${maxDeadlineCutoff}
-                    AND NOT (
-                      status = 'SYNCING'::"EditSyncStatus"
-                      AND updated_at > ${activeLeaseCutoff}
-                    )
-                  ORDER BY created_at ASC
-                  LIMIT ${batchSize}
-                  FOR UPDATE SKIP LOCKED
-                )
-                UPDATE delivery_edit_syncs
-                SET status = 'FAILED'::"EditSyncStatus",
-                    error_code = 'RETENTION_EXPIRED',
-                    last_error = COALESCE(last_error, 'Expired: edit sync exceeded maximum processing deadline'),
-                    updated_at = ${now}
-                WHERE id IN (SELECT id FROM victims)
-                RETURNING id
-              `;
-
-              const expiredGroups = await tx.$queryRaw<Array<{ readonly id: string }>>`
-                WITH victims AS (
-                  SELECT id
-                  FROM incoming_media_groups
-                  WHERE status IN (
-                    'COLLECTING'::"MediaGroupStatus",
-                    'PROCESSING'::"MediaGroupStatus"
-                  )
-                    AND (
-                      created_at <= ${retentionCutoff}
-                      OR (created_at <= ${maxDeadlineCutoff} AND updated_at <= ${activeLeaseCutoff})
-                    )
-                  ORDER BY created_at ASC
-                  LIMIT ${batchSize}
-                  FOR UPDATE SKIP LOCKED
-                )
-                UPDATE incoming_media_groups
-                SET status = 'FAILED'::"MediaGroupStatus",
-                    processed_at = COALESCE(processed_at, ${now}),
-                    updated_at = ${now}
-                WHERE id IN (SELECT id FROM victims)
-                RETURNING id
-              `;
-
-              const expiredIncoming = await tx.$queryRaw<Array<{ readonly id: string }>>`
-                WITH victims AS (
-                  SELECT id
-                  FROM incoming_messages
-                  WHERE received_at <= ${retentionCutoff}
-                    AND status IN (
-                      'RECEIVED'::"IncomingMessageStatus",
-                      'QUEUED'::"IncomingMessageStatus",
-                      'PROCESSING'::"IncomingMessageStatus"
-                    )
-                    AND NOT (
-                      status = 'PROCESSING'::"IncomingMessageStatus"
-                      AND updated_at > ${activeLeaseCutoff}
-                    )
-                    AND NOT (id = ANY(${activeIncomingList}::text[]))
-                  ORDER BY received_at ASC
-                  LIMIT ${batchSize}
-                  FOR UPDATE SKIP LOCKED
-                )
-                UPDATE incoming_messages
-                SET status = 'FAILED'::"IncomingMessageStatus",
-                    processed_at = COALESCE(processed_at, ${now})
-                WHERE id IN (SELECT id FROM victims)
-                RETURNING id
-              `;
-
-              return {
-                lockedOut: false as const,
-                edits: expiredEdits.length,
-                groups: expiredGroups.length,
-                incomingIds: expiredIncoming.map((r) => r.id),
-              };
-            });
-
-            if (expiredBatch.lockedOut) {
-              skippedDueToPgLock = true;
-              break;
-            }
-
-            editSyncsFailed += expiredBatch.edits;
-            mediaGroupsFailed += expiredBatch.groups;
-            incomingMessagesFailed += expiredBatch.incomingIds.length;
-
-            if (queueRegistry && expiredBatch.incomingIds.length > 0) {
-              for (const id of expiredBatch.incomingIds) {
-                if (
-                  await removeWaitingOrDelayedBullMqJobBestEffort(
-                    queueRegistry.incomingPosts,
-                    buildIncomingPostJobId(id),
-                  )
-                ) {
-                  bullmqJobsRemoved += 1;
-                }
-              }
-            }
-
-            if (
-              expiredBatch.edits < batchSize &&
-              expiredBatch.groups < batchSize &&
-              expiredBatch.incomingIds.length < batchSize
-            ) {
-              break;
-            }
           }
         }
       } catch (error) {
@@ -839,169 +998,302 @@ export function createMessageRetentionService(
       }
 
       // -----------------------------------------------------------------------
-      // Phase 2: Permanently purge temporary content on expired IncomingMessages
-      // (textContent, captionContent, payloadJson, contentFingerprint -> NULL)
-      // while preserving lightweight metadata needed by Delivery & MessageSyncMapping.
+      // Batch Group 2: Permanently delete expired delivery sub-records & Delivery
+      // records in controlled child-to-parent batches inside one transaction per batch.
+      // Never touches financial/credit/payment tables.
       // -----------------------------------------------------------------------
       if (!skippedDueToPgLock) {
         try {
-          const protectedIncomingIds: string[] = [];
+          const protectedDeliveryIds: string[] = [];
 
           for (let batch = 0; batch < maxBatchesPerRun; batch += 1) {
             await renewLockBestEffort();
             const batchOutcome = await prisma.$transaction(async (tx) => {
-              if (usePgFallbackLock && !(await acquirePgBatchLock(tx))) {
+              if (!(await acquirePgBatchLock(tx, pgLockNamespace))) {
                 return { lockedOut: true as const };
               }
 
-              const candidates = await tx.$queryRaw<
-                Array<{ readonly id: string; readonly hasActiveDbJob: boolean }>
+              // 2a. Delete expired DeliveryEditSync rows first (references MessageSyncMapping & Delivery)
+              const deletedEditSyncs = await tx.$queryRaw<Array<{ readonly id: string }>>`
+                WITH victims AS (
+                  SELECT id
+                  FROM delivery_edit_syncs
+                  WHERE created_at <= ${retentionCutoff}
+                    AND status IN (
+                      'SYNCED'::"EditSyncStatus",
+                      'UNCHANGED'::"EditSyncStatus",
+                      'SKIPPED'::"EditSyncStatus",
+                      'FALLBACK_APPLIED'::"EditSyncStatus",
+                      'FAILED'::"EditSyncStatus",
+                      'UNCERTAIN'::"EditSyncStatus"
+                    )
+                    AND NOT (id = ANY(${activeEditSyncList}::text[]))
+                  ORDER BY created_at ASC
+                  LIMIT ${batchSize}
+                  FOR UPDATE SKIP LOCKED
+                )
+                DELETE FROM delivery_edit_syncs
+                WHERE id IN (SELECT id FROM victims)
+                RETURNING id
+              `;
+
+              // 2b/2c/2d. Delete expired DeliveryAttempt, DeliveryMediaItem, and MessageSyncMapping
+              // (all 3 are mutually FK-independent after DeliveryEditSync deletion)
+              const subCountsRows = await tx.$queryRaw<
+                Array<{
+                  readonly attemptsDeleted: number;
+                  readonly mediaItemsDeleted: number;
+                  readonly syncMappingsDeleted: number;
+                }>
               >`
-                SELECT
-                  im.id,
-                  (
-                    EXISTS (
+                WITH attempt_victims AS (
+                  SELECT da.id
+                  FROM delivery_attempts da
+                  WHERE da.created_at <= ${retentionCutoff}
+                    AND NOT EXISTS (
                       SELECT 1
                       FROM deliveries d
-                      WHERE d.incoming_message_id = im.id
-                        AND d.user_id = im.user_id
-                        AND d.status = 'DELIVERING'::"DeliveryStatus"
-                        AND d.claimed_at IS NOT NULL
-                        AND d.claimed_at > ${activeLeaseCutoff}
+                      WHERE d.id = da.delivery_id
+                        AND d.user_id = da.user_id
+                        AND (
+                          (
+                            d.status = 'DELIVERING'::"DeliveryStatus"
+                            AND d.claimed_at IS NOT NULL
+                            AND d.claimed_at > ${activeLeaseCutoff}
+                          )
+                          OR d.id = ANY(${activeDeliveryList}::text[])
+                        )
                     )
-                    OR EXISTS (
+                  ORDER BY da.created_at ASC
+                  LIMIT ${batchSize}
+                  FOR UPDATE OF da SKIP LOCKED
+                ),
+                del_attempts AS (
+                  DELETE FROM delivery_attempts
+                  WHERE id IN (SELECT id FROM attempt_victims)
+                  RETURNING id
+                ),
+                media_victims AS (
+                  SELECT dmi.id
+                  FROM delivery_media_items dmi
+                  WHERE dmi.created_at <= ${retentionCutoff}
+                    AND NOT EXISTS (
                       SELECT 1
-                      FROM delivery_media_items dmi
-                      INNER JOIN deliveries d
-                        ON d.id = dmi.delivery_id AND d.user_id = dmi.user_id
-                      WHERE dmi.incoming_message_id = im.id
-                        AND dmi.user_id = im.user_id
-                        AND d.status = 'DELIVERING'::"DeliveryStatus"
-                        AND d.claimed_at IS NOT NULL
-                        AND d.claimed_at > ${activeLeaseCutoff}
+                      FROM deliveries d
+                      WHERE d.id = dmi.delivery_id
+                        AND d.user_id = dmi.user_id
+                        AND (
+                          (
+                            d.status = 'DELIVERING'::"DeliveryStatus"
+                            AND d.claimed_at IS NOT NULL
+                            AND d.claimed_at > ${activeLeaseCutoff}
+                          )
+                          OR d.id = ANY(${activeDeliveryList}::text[])
+                        )
                     )
-                    OR EXISTS (
+                  ORDER BY dmi.created_at ASC
+                  LIMIT ${batchSize}
+                  FOR UPDATE OF dmi SKIP LOCKED
+                ),
+                del_media AS (
+                  DELETE FROM delivery_media_items
+                  WHERE id IN (SELECT id FROM media_victims)
+                  RETURNING id
+                ),
+                mapping_victims AS (
+                  SELECT msm.id
+                  FROM message_sync_mappings msm
+                  WHERE msm.created_at <= ${retentionCutoff}
+                    AND NOT EXISTS (
                       SELECT 1
                       FROM delivery_edit_syncs des
-                      WHERE des.incoming_message_id = im.id
-                        AND des.user_id = im.user_id
+                      WHERE des.mapping_id = msm.id
                         AND des.status IN (
                           'PENDING'::"EditSyncStatus",
                           'QUEUED'::"EditSyncStatus",
                           'SYNCING'::"EditSyncStatus",
                           'RETRYING'::"EditSyncStatus"
                         )
-                        AND des.created_at > ${maxDeadlineCutoff}
+                        AND (
+                          des.created_at > ${maxDeadlineCutoff}
+                          OR (
+                            des.status = 'SYNCING'::"EditSyncStatus"
+                            AND des.updated_at > ${activeLeaseCutoff}
+                          )
+                          OR des.id = ANY(${activeEditSyncList}::text[])
+                        )
                     )
-                    OR EXISTS (
+                    AND NOT EXISTS (
                       SELECT 1
-                      FROM outbox_events oe
-                      WHERE oe.aggregate_type = 'IncomingMessage'
-                        AND oe.aggregate_id = im.id
-                        AND oe.status IN ('PENDING'::"OutboxStatus", 'DISPATCHING'::"OutboxStatus")
-                        AND oe.job_id LIKE '%__edit__%'
-                        AND oe.created_at > ${activeLeaseCutoff}
+                      FROM deliveries d
+                      WHERE d.id = msm.delivery_id
+                        AND d.user_id = msm.user_id
+                        AND (
+                          (
+                            d.status = 'DELIVERING'::"DeliveryStatus"
+                            AND d.claimed_at IS NOT NULL
+                            AND d.claimed_at > ${activeLeaseCutoff}
+                          )
+                          OR d.id = ANY(${activeDeliveryList}::text[])
+                        )
                     )
-                    OR EXISTS (
-                      SELECT 1
-                      FROM translations t
-                      WHERE t.source_incoming_message_id = im.id
-                        AND t.status = 'PENDING'::"TranslationStatus"
-                        AND t.updated_at > ${activeLeaseCutoff}
-                        AND t.created_at > ${maxDeadlineCutoff}
-                    )
-                    OR (
-                      im.status = 'PROCESSING'::"IncomingMessageStatus"
-                      AND im.updated_at > ${activeLeaseCutoff}
-                    )
-                  ) AS "hasActiveDbJob"
-                FROM incoming_messages im
-                WHERE im.content_purged_at IS NULL
-                  AND im.received_at <= ${retentionCutoff}
-                  AND NOT (im.id = ANY(${protectedIncomingIds}::text[]))
-                ORDER BY im.received_at ASC
-                LIMIT ${batchSize}
-                FOR UPDATE OF im SKIP LOCKED
+                  ORDER BY msm.created_at ASC
+                  LIMIT ${batchSize}
+                  FOR UPDATE OF msm SKIP LOCKED
+                ),
+                del_mappings AS (
+                  DELETE FROM message_sync_mappings
+                  WHERE id IN (SELECT id FROM mapping_victims)
+                  RETURNING id
+                )
+                SELECT
+                  (SELECT COUNT(*)::int FROM del_attempts) AS "attemptsDeleted",
+                  (SELECT COUNT(*)::int FROM del_media) AS "mediaItemsDeleted",
+                  (SELECT COUNT(*)::int FROM del_mappings) AS "syncMappingsDeleted"
               `;
 
-              if (candidates.length === 0) {
-                return {
-                  lockedOut: false as const,
-                  fetched: 0,
-                  purged: 0,
-                  newlyProtected: [] as string[],
-                };
-              }
+              const subCounts = subCountsRows[0];
+
+              // 2e. Delete expired Delivery records (DELIVERED, FAILED, SKIPPED, CANCELLED, UNCERTAIN)
+              const candidates = await tx.$queryRaw<
+                Array<{ readonly id: string; readonly hasActiveWork: boolean }>
+              >`
+                SELECT
+                  d.id,
+                  (
+                    d.status IN (
+                      'PENDING'::"DeliveryStatus",
+                      'QUEUED'::"DeliveryStatus",
+                      'RETRYING'::"DeliveryStatus",
+                      'DELIVERING'::"DeliveryStatus"
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM delivery_edit_syncs des
+                      WHERE des.delivery_id = d.id
+                        AND des.status IN (
+                          'PENDING'::"EditSyncStatus",
+                          'QUEUED'::"EditSyncStatus",
+                          'SYNCING'::"EditSyncStatus",
+                          'RETRYING'::"EditSyncStatus"
+                        )
+                        AND (
+                          des.created_at > ${maxDeadlineCutoff}
+                          OR (
+                            des.status = 'SYNCING'::"EditSyncStatus"
+                            AND des.updated_at > ${activeLeaseCutoff}
+                          )
+                          OR des.id = ANY(${activeEditSyncList}::text[])
+                        )
+                    )
+                  ) AS "hasActiveWork"
+                FROM deliveries d
+                WHERE d.created_at <= ${retentionCutoff}
+                  AND NOT (d.id = ANY(${protectedDeliveryIds}::text[]))
+                ORDER BY d.created_at ASC
+                LIMIT ${batchSize}
+                FOR UPDATE OF d SKIP LOCKED
+              `;
 
               const eligibleIds: string[] = [];
               const newlyProtected: string[] = [];
 
               for (const candidate of candidates) {
-                if (candidate.hasActiveDbJob || activeBullMq.incomingMessageIds.has(candidate.id)) {
+                if (candidate.hasActiveWork || activeBullMq.deliveryIds.has(candidate.id)) {
                   newlyProtected.push(candidate.id);
                 } else {
                   eligibleIds.push(candidate.id);
                 }
               }
 
-              let purged = 0;
+              let deletedDeliveryIds: string[] = [];
               if (eligibleIds.length > 0) {
-                purged = await tx.$executeRaw`
-                  UPDATE incoming_messages
-                  SET text_content = NULL,
-                      caption_content = NULL,
-                      payload_json = NULL,
-                      content_fingerprint = NULL,
-                      content_purged_at = ${now}
+                const deleted = await tx.$queryRaw<Array<{ readonly id: string }>>`
+                  DELETE FROM deliveries
                   WHERE id = ANY(${eligibleIds}::text[])
-                    AND content_purged_at IS NULL
+                    AND status IN (
+                      'DELIVERED'::"DeliveryStatus",
+                      'FAILED'::"DeliveryStatus",
+                      'SKIPPED'::"DeliveryStatus",
+                      'CANCELLED'::"DeliveryStatus",
+                      'UNCERTAIN'::"DeliveryStatus"
+                    )
+                  RETURNING id
                 `;
+                deletedDeliveryIds = deleted.map((r) => r.id);
               }
 
               return {
                 lockedOut: false as const,
-                fetched: candidates.length,
-                purged,
+                editSyncsDeleted: deletedEditSyncs.length,
+                attemptsDeleted: subCounts?.attemptsDeleted ?? 0,
+                mediaItemsDeleted: subCounts?.mediaItemsDeleted ?? 0,
+                syncMappingsDeleted: subCounts?.syncMappingsDeleted ?? 0,
+                fetchedDeliveries: candidates.length,
+                deletedDeliveryIds,
                 newlyProtected,
               };
-            });
+            }, CLEANUP_TX_OPTIONS);
 
             if (batchOutcome.lockedOut) {
               skippedDueToPgLock = true;
               break;
             }
 
-            expiredRecordsFound += batchOutcome.fetched;
-            incomingMessagesPurged += batchOutcome.purged;
+            deliveryEditSyncsDeleted += batchOutcome.editSyncsDeleted;
+            deliveryAttemptsDeleted += batchOutcome.attemptsDeleted;
+            deliveryMediaItemsDeleted += batchOutcome.mediaItemsDeleted;
+            messageSyncMappingsDeleted += batchOutcome.syncMappingsDeleted;
+            deliveriesDeleted += batchOutcome.deletedDeliveryIds.length;
             activeProtectedCount += batchOutcome.newlyProtected.length;
-            protectedIncomingIds.push(...batchOutcome.newlyProtected);
+            protectedDeliveryIds.push(...batchOutcome.newlyProtected);
+            expiredRecordsFound +=
+              batchOutcome.editSyncsDeleted +
+              batchOutcome.attemptsDeleted +
+              batchOutcome.mediaItemsDeleted +
+              batchOutcome.syncMappingsDeleted +
+              batchOutcome.fetchedDeliveries;
 
-            if (batchOutcome.fetched < batchSize) {
+            if (batchOutcome.deletedDeliveryIds.length > 0) {
+              redisDeliveryReceiptsDeleted += await deleteRedisDeliveryReceiptsBestEffort(
+                batchOutcome.deletedDeliveryIds,
+              );
+            }
+
+            if (
+              batchOutcome.editSyncsDeleted < batchSize &&
+              batchOutcome.attemptsDeleted < batchSize &&
+              batchOutcome.mediaItemsDeleted < batchSize &&
+              batchOutcome.syncMappingsDeleted < batchSize &&
+              batchOutcome.fetchedDeliveries < batchSize
+            ) {
               break;
             }
           }
         } catch (error) {
-          recordPhaseFailure('purge_incoming_messages', error);
+          recordPhaseFailure('delete_deliveries_and_subrecords', error);
         }
       }
 
       // -----------------------------------------------------------------------
-      // Phase 3: Permanently delete expired Translation rows (including translations
-      // originated by expired IncomingMessages) + clear Redis cache keys.
-      // Deliveries/MediaItems/EditSyncs preserve metadata via ON DELETE SET NULL.
+      // Batch Group 3: Permanently delete expired Translations (BEFORE IncomingMessage
+      // so source_incoming_message_id linkage is intact) and expired IncomingMessages
+      // inside one bounded transaction per batch.
       // -----------------------------------------------------------------------
       if (!skippedDueToPgLock) {
         try {
           const protectedTranslationIds: string[] = [];
+          const protectedIncomingIds: string[] = [];
 
           for (let batch = 0; batch < maxBatchesPerRun; batch += 1) {
             await renewLockBestEffort();
             const batchOutcome = await prisma.$transaction(async (tx) => {
-              if (usePgFallbackLock && !(await acquirePgBatchLock(tx))) {
+              if (!(await acquirePgBatchLock(tx, pgLockNamespace))) {
                 return { lockedOut: true as const };
               }
 
-              const candidates = await tx.$queryRaw<
+              // 3a. Expired Translation rows
+              const translationCandidates = await tx.$queryRaw<
                 Array<{
                   readonly id: string;
                   readonly contentFingerprint: string;
@@ -1036,12 +1328,13 @@ export function createMessageRetentionService(
                           'RETRYING'::"DeliveryStatus"
                         )
                         AND (
-                          im.received_at > ${retentionCutoff}
+                          im.created_at > ${retentionCutoff}
                           OR (
                             d.status = 'DELIVERING'::"DeliveryStatus"
                             AND d.claimed_at IS NOT NULL
                             AND d.claimed_at > ${activeLeaseCutoff}
                           )
+                          OR d.id = ANY(${activeDeliveryList}::text[])
                         )
                     )
                     OR EXISTS (
@@ -1059,12 +1352,13 @@ export function createMessageRetentionService(
                           'RETRYING'::"DeliveryStatus"
                         )
                         AND (
-                          im.received_at > ${retentionCutoff}
+                          im.created_at > ${retentionCutoff}
                           OR (
                             d.status = 'DELIVERING'::"DeliveryStatus"
                             AND d.claimed_at IS NOT NULL
                             AND d.claimed_at > ${activeLeaseCutoff}
                           )
+                          OR d.id = ANY(${activeDeliveryList}::text[])
                         )
                     )
                     OR EXISTS (
@@ -1077,7 +1371,14 @@ export function createMessageRetentionService(
                           'SYNCING'::"EditSyncStatus",
                           'RETRYING'::"EditSyncStatus"
                         )
-                        AND des.created_at > ${maxDeadlineCutoff}
+                        AND (
+                          des.created_at > ${maxDeadlineCutoff}
+                          OR (
+                            des.status = 'SYNCING'::"EditSyncStatus"
+                            AND des.updated_at > ${activeLeaseCutoff}
+                          )
+                          OR des.id = ANY(${activeEditSyncList}::text[])
+                        )
                     )
                   ) AS "hasActiveReference"
                 FROM translations t
@@ -1087,7 +1388,7 @@ export function createMessageRetentionService(
                     SELECT 1
                     FROM incoming_messages im
                     WHERE im.id = t.source_incoming_message_id
-                      AND im.received_at <= ${retentionCutoff}
+                      AND im.created_at <= ${retentionCutoff}
                   )
                 )
                   AND NOT (t.id = ANY(${protectedTranslationIds}::text[]))
@@ -1096,44 +1397,30 @@ export function createMessageRetentionService(
                 FOR UPDATE OF t SKIP LOCKED
               `;
 
-              if (candidates.length === 0) {
-                return {
-                  lockedOut: false as const,
-                  fetched: 0,
-                  deletedRows: [] as Array<{
-                    readonly contentFingerprint: string;
-                    readonly configFingerprint: string;
-                    readonly targetLanguage: string;
-                    readonly provider: string;
-                  }>,
-                  newlyProtected: [] as string[],
-                };
-              }
+              const eligibleTranslations: typeof translationCandidates = [];
+              const newlyProtectedTranslations: string[] = [];
 
-              const eligible: typeof candidates = [];
-              const newlyProtected: string[] = [];
-
-              for (const candidate of candidates) {
+              for (const candidate of translationCandidates) {
                 if (
                   candidate.hasActiveReference ||
                   activeBullMq.translationIds.has(candidate.id)
                 ) {
-                  newlyProtected.push(candidate.id);
+                  newlyProtectedTranslations.push(candidate.id);
                 } else {
-                  eligible.push(candidate);
+                  eligibleTranslations.push(candidate);
                 }
               }
 
-              let deletedRows: Array<{
+              let deletedTranslationRows: Array<{
                 readonly contentFingerprint: string;
                 readonly configFingerprint: string;
                 readonly targetLanguage: string;
                 readonly provider: string;
               }> = [];
 
-              if (eligible.length > 0) {
-                const eligibleIds = eligible.map((row) => row.id);
-                deletedRows = await tx.$queryRaw<
+              if (eligibleTranslations.length > 0) {
+                const eligibleIds = eligibleTranslations.map((row) => row.id);
+                deletedTranslationRows = await tx.$queryRaw<
                   Array<{
                     readonly contentFingerprint: string;
                     readonly configFingerprint: string;
@@ -1151,52 +1438,246 @@ export function createMessageRetentionService(
                 `;
               }
 
+              // 3b. Expired IncomingMessage rows
+              const incomingCandidates = await tx.$queryRaw<
+                Array<{
+                  readonly id: string;
+                  readonly contentPurgedAt: Date | null;
+                  readonly hasActiveDbJob: boolean;
+                  readonly hasNonExpiredDelivery: boolean;
+                }>
+              >`
+                SELECT
+                  im.id,
+                  im.content_purged_at AS "contentPurgedAt",
+                  (
+                    EXISTS (
+                      SELECT 1
+                      FROM deliveries d
+                      WHERE d.incoming_message_id = im.id
+                        AND d.user_id = im.user_id
+                        AND (
+                          d.status IN (
+                            'PENDING'::"DeliveryStatus",
+                            'QUEUED'::"DeliveryStatus",
+                            'RETRYING'::"DeliveryStatus",
+                            'DELIVERING'::"DeliveryStatus"
+                          )
+                          OR d.id = ANY(${activeDeliveryList}::text[])
+                        )
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM delivery_media_items dmi
+                      INNER JOIN deliveries d
+                        ON d.id = dmi.delivery_id AND d.user_id = dmi.user_id
+                      WHERE dmi.incoming_message_id = im.id
+                        AND dmi.user_id = im.user_id
+                        AND (
+                          d.status IN (
+                            'PENDING'::"DeliveryStatus",
+                            'QUEUED'::"DeliveryStatus",
+                            'RETRYING'::"DeliveryStatus",
+                            'DELIVERING'::"DeliveryStatus"
+                          )
+                          OR d.id = ANY(${activeDeliveryList}::text[])
+                        )
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM delivery_edit_syncs des
+                      WHERE des.incoming_message_id = im.id
+                        AND des.user_id = im.user_id
+                        AND des.status IN (
+                          'PENDING'::"EditSyncStatus",
+                          'QUEUED'::"EditSyncStatus",
+                          'SYNCING'::"EditSyncStatus",
+                          'RETRYING'::"EditSyncStatus"
+                        )
+                        AND (
+                          des.created_at > ${maxDeadlineCutoff}
+                          OR (
+                            des.status = 'SYNCING'::"EditSyncStatus"
+                            AND des.updated_at > ${activeLeaseCutoff}
+                          )
+                          OR des.id = ANY(${activeEditSyncList}::text[])
+                        )
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM outbox_events oe
+                      WHERE oe.aggregate_type = 'IncomingMessage'
+                        AND oe.aggregate_id = im.id
+                        AND oe.status IN ('PENDING'::"OutboxStatus", 'DISPATCHING'::"OutboxStatus")
+                        AND oe.job_id LIKE '%__edit__%'
+                        AND oe.created_at > ${activeLeaseCutoff}
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM translations t
+                      WHERE t.source_incoming_message_id = im.id
+                        AND t.status = 'PENDING'::"TranslationStatus"
+                        AND t.updated_at > ${activeLeaseCutoff}
+                        AND t.created_at > ${maxDeadlineCutoff}
+                    )
+                    OR (
+                      im.status = 'PROCESSING'::"IncomingMessageStatus"
+                      AND im.updated_at > ${activeLeaseCutoff}
+                    )
+                  ) AS "hasActiveDbJob",
+                  (
+                    EXISTS (
+                      SELECT 1
+                      FROM deliveries d
+                      WHERE d.incoming_message_id = im.id
+                        AND d.user_id = im.user_id
+                        AND d.created_at > ${retentionCutoff}
+                    )
+                    OR EXISTS (
+                      SELECT 1
+                      FROM delivery_media_items dmi
+                      INNER JOIN deliveries d
+                        ON d.id = dmi.delivery_id AND d.user_id = dmi.user_id
+                      WHERE dmi.incoming_message_id = im.id
+                        AND dmi.user_id = im.user_id
+                        AND d.created_at > ${retentionCutoff}
+                    )
+                  ) AS "hasNonExpiredDelivery"
+                FROM incoming_messages im
+                WHERE im.created_at <= ${retentionCutoff}
+                  AND NOT (im.id = ANY(${protectedIncomingIds}::text[]))
+                ORDER BY im.created_at ASC
+                LIMIT ${batchSize}
+                FOR UPDATE OF im SKIP LOCKED
+              `;
+
+              const deletableIncomingIds: string[] = [];
+              const purgeOnlyIncomingIds: string[] = [];
+              const newlyProtectedIncoming: string[] = [];
+
+              for (const candidate of incomingCandidates) {
+                if (candidate.hasActiveDbJob || activeBullMq.incomingMessageIds.has(candidate.id)) {
+                  newlyProtectedIncoming.push(candidate.id);
+                } else if (candidate.hasNonExpiredDelivery) {
+                  newlyProtectedIncoming.push(candidate.id);
+                  if (candidate.contentPurgedAt === null) {
+                    purgeOnlyIncomingIds.push(candidate.id);
+                  }
+                } else {
+                  deletableIncomingIds.push(candidate.id);
+                }
+              }
+
+              let purgedIncoming = 0;
+              if (purgeOnlyIncomingIds.length > 0) {
+                purgedIncoming = await tx.$executeRaw`
+                  UPDATE incoming_messages
+                  SET text_content = NULL,
+                      caption_content = NULL,
+                      payload_json = NULL,
+                      content_fingerprint = NULL,
+                      content_purged_at = ${now}
+                  WHERE id = ANY(${purgeOnlyIncomingIds}::text[])
+                    AND content_purged_at IS NULL
+                `;
+              }
+
+              let deletedIncoming = 0;
+              if (deletableIncomingIds.length > 0) {
+                const deletedRows = await tx.$queryRaw<Array<{ readonly id: string }>>`
+                  DELETE FROM incoming_messages
+                  WHERE id = ANY(${deletableIncomingIds}::text[])
+                  RETURNING id
+                `;
+                deletedIncoming = deletedRows.length;
+              }
+
               return {
                 lockedOut: false as const,
-                fetched: candidates.length,
-                deletedRows,
-                newlyProtected,
+                fetchedTranslations: translationCandidates.length,
+                deletedTranslationRows,
+                newlyProtectedTranslations,
+                fetchedIncoming: incomingCandidates.length,
+                deletedIncoming,
+                purgedIncoming,
+                newlyProtectedIncoming,
               };
-            });
+            }, CLEANUP_TX_OPTIONS);
 
             if (batchOutcome.lockedOut) {
               skippedDueToPgLock = true;
               break;
             }
 
-            expiredRecordsFound += batchOutcome.fetched;
-            translationsDeleted += batchOutcome.deletedRows.length;
-            activeProtectedCount += batchOutcome.newlyProtected.length;
-            protectedTranslationIds.push(...batchOutcome.newlyProtected);
+            expiredRecordsFound +=
+              batchOutcome.fetchedTranslations + batchOutcome.fetchedIncoming;
+            translationsDeleted += batchOutcome.deletedTranslationRows.length;
+            incomingMessagesDeleted += batchOutcome.deletedIncoming;
+            incomingMessagesPurged += batchOutcome.purgedIncoming;
+            activeProtectedCount +=
+              batchOutcome.newlyProtectedTranslations.length +
+              batchOutcome.newlyProtectedIncoming.length;
+            protectedTranslationIds.push(...batchOutcome.newlyProtectedTranslations);
+            protectedIncomingIds.push(...batchOutcome.newlyProtectedIncoming);
 
-            if (batchOutcome.deletedRows.length > 0) {
+            if (batchOutcome.deletedTranslationRows.length > 0) {
               redisTranslationKeysDeleted += await deleteRedisTranslationKeysBestEffort(
-                batchOutcome.deletedRows,
+                batchOutcome.deletedTranslationRows,
               );
             }
 
-            if (batchOutcome.fetched < batchSize) {
+            if (
+              batchOutcome.fetchedTranslations < batchSize &&
+              batchOutcome.fetchedIncoming < batchSize
+            ) {
               break;
             }
           }
         } catch (error) {
-          recordPhaseFailure('delete_translations', error);
+          recordPhaseFailure('delete_translations_and_incoming_messages', error);
         }
       }
 
       // -----------------------------------------------------------------------
-      // Phase 4: Delete expired OutboxEvent temporary processing payloads (batched)
+      // Batch Group 4: Delete expired finalized IncomingMediaGroup, OutboxEvent,
+      // and DeadLetterJob records in a single multi-CTE statement per batch.
+      // (All 3 tables are mutually FK-independent.)
       // -----------------------------------------------------------------------
       if (!skippedDueToPgLock) {
         try {
           for (let batch = 0; batch < maxBatchesPerRun; batch += 1) {
             await renewLockBestEffort();
-            const deletedCount = await prisma.$transaction(async (tx) => {
-              if (usePgFallbackLock && !(await acquirePgBatchLock(tx))) {
-                return -1;
+            const batchOutcome = await prisma.$transaction(async (tx) => {
+              if (!(await acquirePgBatchLock(tx, pgLockNamespace))) {
+                return { lockedOut: true as const };
               }
-              const deleted = await tx.$queryRaw<Array<{ readonly id: string }>>`
-                WITH victims AS (
+              const countsRows = await tx.$queryRaw<
+                Array<{
+                  readonly mediaGroupsDeleted: number;
+                  readonly outboxDeleted: number;
+                  readonly dlqDeleted: number;
+                }>
+              >`
+                WITH group_victims AS (
+                  SELECT id
+                  FROM incoming_media_groups
+                  WHERE created_at <= ${retentionCutoff}
+                    AND status IN (
+                      'PROCESSED'::"MediaGroupStatus",
+                      'SKIPPED'::"MediaGroupStatus",
+                      'FAILED'::"MediaGroupStatus"
+                    )
+                    AND NOT (id = ANY(${activeMediaGroupList}::text[]))
+                  ORDER BY created_at ASC
+                  LIMIT ${batchSize}
+                  FOR UPDATE SKIP LOCKED
+                ),
+                del_groups AS (
+                  DELETE FROM incoming_media_groups
+                  WHERE id IN (SELECT id FROM group_victims)
+                  RETURNING id
+                ),
+                outbox_victims AS (
                   SELECT id
                   FROM outbox_events
                   WHERE created_at <= ${retentionCutoff}
@@ -1208,126 +1689,137 @@ export function createMessageRetentionService(
                   ORDER BY created_at ASC
                   LIMIT ${batchSize}
                   FOR UPDATE SKIP LOCKED
-                )
-                DELETE FROM outbox_events
-                WHERE id IN (SELECT id FROM victims)
-                RETURNING id
-              `;
-              return deleted.length;
-            });
-
-            if (deletedCount < 0) {
-              skippedDueToPgLock = true;
-              break;
-            }
-
-            expiredRecordsFound += deletedCount;
-            outboxEventsDeleted += deletedCount;
-
-            if (deletedCount < batchSize) {
-              break;
-            }
-          }
-        } catch (error) {
-          recordPhaseFailure('delete_outbox_events', error);
-        }
-      }
-
-      // -----------------------------------------------------------------------
-      // Phase 5: Delete expired DeadLetterJob payloads (batched)
-      // -----------------------------------------------------------------------
-      if (!skippedDueToPgLock) {
-        try {
-          for (let batch = 0; batch < maxBatchesPerRun; batch += 1) {
-            await renewLockBestEffort();
-            const deletedCount = await prisma.$transaction(async (tx) => {
-              if (usePgFallbackLock && !(await acquirePgBatchLock(tx))) {
-                return -1;
-              }
-              const deleted = await tx.$queryRaw<Array<{ readonly id: string }>>`
-                WITH victims AS (
+                ),
+                del_outbox AS (
+                  DELETE FROM outbox_events
+                  WHERE id IN (SELECT id FROM outbox_victims)
+                  RETURNING id
+                ),
+                dlq_victims AS (
                   SELECT id
                   FROM dead_letter_jobs
-                  WHERE failed_at <= ${retentionCutoff}
-                  ORDER BY failed_at ASC
-                  LIMIT ${batchSize}
-                  FOR UPDATE SKIP LOCKED
-                )
-                DELETE FROM dead_letter_jobs
-                WHERE id IN (SELECT id FROM victims)
-                RETURNING id
-              `;
-              return deleted.length;
-            });
-
-            if (deletedCount < 0) {
-              skippedDueToPgLock = true;
-              break;
-            }
-
-            expiredRecordsFound += deletedCount;
-            deadLetterJobsDeleted += deletedCount;
-
-            if (deletedCount < batchSize) {
-              break;
-            }
-          }
-        } catch (error) {
-          recordPhaseFailure('delete_dead_letter_jobs', error);
-        }
-      }
-
-      // -----------------------------------------------------------------------
-      // Phase 6: Delete expired finalized IncomingMediaGroup assembly rows (batched)
-      // -----------------------------------------------------------------------
-      if (!skippedDueToPgLock) {
-        try {
-          for (let batch = 0; batch < maxBatchesPerRun; batch += 1) {
-            await renewLockBestEffort();
-            const deletedCount = await prisma.$transaction(async (tx) => {
-              if (usePgFallbackLock && !(await acquirePgBatchLock(tx))) {
-                return -1;
-              }
-              const deleted = await tx.$queryRaw<Array<{ readonly id: string }>>`
-                WITH victims AS (
-                  SELECT id
-                  FROM incoming_media_groups
                   WHERE created_at <= ${retentionCutoff}
-                    AND status IN (
-                      'PROCESSED'::"MediaGroupStatus",
-                      'SKIPPED'::"MediaGroupStatus",
-                      'FAILED'::"MediaGroupStatus"
-                    )
                   ORDER BY created_at ASC
                   LIMIT ${batchSize}
                   FOR UPDATE SKIP LOCKED
+                ),
+                del_dlq AS (
+                  DELETE FROM dead_letter_jobs
+                  WHERE id IN (SELECT id FROM dlq_victims)
+                  RETURNING id
                 )
-                DELETE FROM incoming_media_groups
-                WHERE id IN (SELECT id FROM victims)
-                RETURNING id
+                SELECT
+                  (SELECT COUNT(*)::int FROM del_groups) AS "mediaGroupsDeleted",
+                  (SELECT COUNT(*)::int FROM del_outbox) AS "outboxDeleted",
+                  (SELECT COUNT(*)::int FROM del_dlq) AS "dlqDeleted"
               `;
-              return deleted.length;
-            });
 
-            if (deletedCount < 0) {
+              const row = countsRows[0];
+              return {
+                lockedOut: false as const,
+                mediaGroupsDeleted: row?.mediaGroupsDeleted ?? 0,
+                outboxDeleted: row?.outboxDeleted ?? 0,
+                dlqDeleted: row?.dlqDeleted ?? 0,
+              };
+            }, CLEANUP_TX_OPTIONS);
+
+            if (batchOutcome.lockedOut) {
               skippedDueToPgLock = true;
               break;
             }
 
-            expiredRecordsFound += deletedCount;
-            incomingMediaGroupsDeleted += deletedCount;
+            incomingMediaGroupsDeleted += batchOutcome.mediaGroupsDeleted;
+            outboxEventsDeleted += batchOutcome.outboxDeleted;
+            deadLetterJobsDeleted += batchOutcome.dlqDeleted;
+            expiredRecordsFound +=
+              batchOutcome.mediaGroupsDeleted +
+              batchOutcome.outboxDeleted +
+              batchOutcome.dlqDeleted;
 
-            if (deletedCount < batchSize) {
+            if (
+              batchOutcome.mediaGroupsDeleted < batchSize &&
+              batchOutcome.outboxDeleted < batchSize &&
+              batchOutcome.dlqDeleted < batchSize
+            ) {
               break;
             }
           }
         } catch (error) {
-          recordPhaseFailure('delete_incoming_media_groups', error);
+          recordPhaseFailure('delete_operational_queue_tables', error);
         }
       }
 
       // -----------------------------------------------------------------------
-      // Phase 7: Sweep stale local temporary media files (never touches Telegram)
+      // Phase 8: Coordinated BullMQ & Redis Cleanup (runs even when idle!)
+      // Removes expired completed, failed, and abandoned (wait/delayed/prioritized/paused)
+      // jobs across all queues and trims event streams. NEVER removes active jobs.
+      // -----------------------------------------------------------------------
+      if (!skippedDueToPgLock && queueRegistry) {
+        try {
+          const queueEntries: ReadonlyArray<
+            readonly [QueueName, Pick<Queue<unknown, unknown>, 'clean' | 'trimEvents'>]
+          > = [
+            [QUEUE_NAMES.INCOMING_POSTS, queueRegistry.incomingPosts],
+            [QUEUE_NAMES.USER_DISTRIBUTION, queueRegistry.userDistributions],
+            [QUEUE_NAMES.TRANSLATIONS, queueRegistry.translations],
+            [QUEUE_NAMES.DELIVERIES, queueRegistry.deliveries],
+          ];
+
+          for (const [queueName, queue] of queueEntries) {
+            await renewLockBestEffort();
+            const policyRetention = resolveQueueRetentionMs(queueName);
+            const completedRetentionMs = Math.min(
+              STRICT_MESSAGE_RETENTION_MS,
+              Math.max(1_000, options.completedJobRetentionMs ?? policyRetention.completedRetentionMs),
+            );
+            const failedRetentionMs = Math.min(
+              STRICT_MESSAGE_RETENTION_MS,
+              Math.max(1_000, options.failedJobRetentionMs ?? policyRetention.failedRetentionMs),
+            );
+
+            const wallNowMs = Date.now();
+            const completedGraceMs = computeBullMqCleanGraceMs(now, completedRetentionMs, wallNowMs);
+            const failedGraceMs = computeBullMqCleanGraceMs(now, failedRetentionMs, wallNowMs);
+            const abandonedGraceMs = computeBullMqCleanGraceMs(
+              now,
+              STRICT_MESSAGE_RETENTION_MS,
+              wallNowMs,
+            );
+
+            const [
+              cleanedCompleted,
+              cleanedFailed,
+              cleanedDelayed,
+              cleanedPrioritized,
+              cleanedWait,
+              cleanedPaused,
+            ] = await Promise.all([
+              queue.clean(completedGraceMs, bullmqCleanLimitPerState, 'completed'),
+              queue.clean(failedGraceMs, bullmqCleanLimitPerState, 'failed'),
+              queue.clean(abandonedGraceMs, bullmqCleanLimitPerState, 'delayed'),
+              queue.clean(abandonedGraceMs, bullmqCleanLimitPerState, 'prioritized'),
+              queue.clean(abandonedGraceMs, bullmqCleanLimitPerState, 'wait'),
+              queue.clean(abandonedGraceMs, bullmqCleanLimitPerState, 'paused'),
+            ]);
+
+            redisCompletedJobsRemoved += cleanedCompleted.length;
+            redisFailedJobsRemoved += cleanedFailed.length;
+            redisAbandonedJobsRemoved +=
+              cleanedDelayed.length +
+              cleanedPrioritized.length +
+              cleanedWait.length +
+              cleanedPaused.length;
+
+            // Keep BullMQ Redis event stream bounded so Redis memory never grows unboundedly.
+            await queue.trimEvents(MAX_QUEUE_EVENT_STREAM_LENGTH).catch(() => undefined);
+          }
+        } catch (error) {
+          recordPhaseFailure('cleanup_bullmq_redis_queues', error);
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Phase 9: Sweep stale local temporary media files (never touches Telegram)
       // -----------------------------------------------------------------------
       if (!skippedDueToPgLock && tempMediaManager) {
         try {
@@ -1343,21 +1835,46 @@ export function createMessageRetentionService(
     }
 
     const durationMs = Math.max(0, Date.now() - wallStartMs);
-    const recordsDeleted =
-      incomingMessagesPurged +
+    const temporaryRecordsDeleted =
+      deliveryAttemptsDeleted +
+      deliveryMediaItemsDeleted +
+      messageSyncMappingsDeleted +
+      deliveryEditSyncsDeleted +
       translationsDeleted +
       outboxEventsDeleted +
       deadLetterJobsDeleted +
       incomingMediaGroupsDeleted;
+    const recordsDeleted =
+      incomingMessagesDeleted +
+      incomingMessagesPurged +
+      deliveriesDeleted +
+      temporaryRecordsDeleted;
+    const redisJobsRemoved =
+      redisCompletedJobsRemoved +
+      redisFailedJobsRemoved +
+      redisAbandonedJobsRemoved +
+      bullmqJobsRemoved;
 
     const breakdown: MessageRetentionCleanupBreakdown = {
+      incomingMessagesDeleted,
       incomingMessagesPurged,
+      deliveriesDeleted,
+      deliveryAttemptsDeleted,
+      deliveryMediaItemsDeleted,
+      messageSyncMappingsDeleted,
+      deliveryEditSyncsDeleted,
       translationsDeleted,
       outboxEventsDeleted,
       deadLetterJobsDeleted,
       incomingMediaGroupsDeleted,
+      temporaryRecordsDeleted,
       tempMediaFilesDeleted,
       redisTranslationKeysDeleted,
+      redisDeliveryReceiptsDeleted,
+      redisCompletedJobsRemoved,
+      redisFailedJobsRemoved,
+      redisAbandonedJobsRemoved,
+      redisJobsRemoved,
     };
 
     const stuckJobsExpired: StuckJobsExpiredSummary = {
@@ -1397,7 +1914,7 @@ export function createMessageRetentionService(
               lastSuccessfulCleanupAt,
               durationMs,
             },
-            '24-hour message retention cleanup repeatedly failed; triggering operational alert',
+            '24-hour database retention cleanup repeatedly failed; triggering operational alert',
           );
           if (alertMonitor) {
             await alertMonitor.evaluateOnce().catch(() => undefined);
@@ -1423,6 +1940,10 @@ export function createMessageRetentionService(
       skippedDueToLock: skippedDueToPgLock,
       expiredRecordsFound,
       recordsDeleted,
+      incomingMessagesDeleted,
+      deliveriesDeleted,
+      temporaryRecordsDeleted,
+      redisJobsRemoved,
       failedDeletionCount,
       activeProtectedCount,
       breakdown,
@@ -1444,6 +1965,10 @@ export function createMessageRetentionService(
           durationMs: result.durationMs,
           expiredRecordsFound: result.expiredRecordsFound,
           recordsDeleted: result.recordsDeleted,
+          incomingMessagesDeleted: result.incomingMessagesDeleted,
+          deliveriesDeleted: result.deliveriesDeleted,
+          temporaryRecordsDeleted: result.temporaryRecordsDeleted,
+          redisJobsRemoved: result.redisJobsRemoved,
           failedDeletionCount: result.failedDeletionCount,
           activeProtectedCount: result.activeProtectedCount,
           lastSuccessfulCleanupAt: result.lastSuccessfulCleanupAt,
@@ -1452,8 +1977,8 @@ export function createMessageRetentionService(
           stuckJobsExpired: result.stuckJobsExpired,
         },
         result.failedDeletionCount > 0
-          ? 'Completed 24-hour message retention cleanup run with partial failures'
-          : 'Completed 24-hour message retention cleanup run',
+          ? 'Completed 24-hour database retention cleanup run with partial failures'
+          : 'Completed 24-hour database retention cleanup run',
       );
     }
 
@@ -1472,6 +1997,10 @@ export function createMessageRetentionService(
         skippedDueToLock: true,
         expiredRecordsFound: 0,
         recordsDeleted: 0,
+        incomingMessagesDeleted: 0,
+        deliveriesDeleted: 0,
+        temporaryRecordsDeleted: 0,
+        redisJobsRemoved: 0,
         failedDeletionCount: 0,
         activeProtectedCount: 0,
         breakdown: emptyBreakdown(),
@@ -1500,7 +2029,7 @@ export function createMessageRetentionService(
         .catch((error: unknown) => {
           logger.error(
             { component: 'message-retention', err: sanitizeErrorForLog(error) },
-            'Unhandled error in scheduled 24-hour message retention cleanup run',
+            'Unhandled error in scheduled 24-hour database retention cleanup run',
           );
         })
         .finally(() => {
@@ -1546,7 +2075,7 @@ export function createMessageRetentionService(
       if (!enabled) {
         logger.info(
           { component: 'message-retention' },
-          'Automatic 24-hour message retention cleanup scheduler is disabled by configuration',
+          'Automatic 24-hour database retention cleanup scheduler is disabled by configuration',
         );
         return Promise.resolve();
       }
@@ -1563,7 +2092,7 @@ export function createMessageRetentionService(
           maxProcessingDeadlineMs,
           activeJobLeaseMs,
         },
-        'Started automatic 24-hour message retention cleanup scheduler',
+        'Started automatic 24-hour database retention cleanup scheduler',
       );
 
       if (initialDelayMs === 0) {
@@ -1571,7 +2100,7 @@ export function createMessageRetentionService(
           .catch((error: unknown) => {
             logger.error(
               { component: 'message-retention', err: sanitizeErrorForLog(error) },
-              'Unhandled error in startup 24-hour message retention cleanup run',
+              'Unhandled error in startup 24-hour database retention cleanup run',
             );
           })
           .finally(() => {
@@ -1584,7 +2113,7 @@ export function createMessageRetentionService(
             .catch((error: unknown) => {
               logger.error(
                 { component: 'message-retention', err: sanitizeErrorForLog(error) },
-                'Unhandled error in initial 24-hour message retention cleanup run',
+                'Unhandled error in initial 24-hour database retention cleanup run',
               );
             })
             .finally(() => {
@@ -1615,7 +2144,7 @@ export function createMessageRetentionService(
       }
       logger.info(
         { component: 'message-retention', totalRuns, lastSuccessfulCleanupAt },
-        'Stopped automatic 24-hour message retention cleanup scheduler',
+        'Stopped automatic 24-hour database retention cleanup scheduler',
       );
     },
   };

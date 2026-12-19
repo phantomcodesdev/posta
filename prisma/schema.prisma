@@ -340,6 +340,7 @@ model IncomingMessage {
   receivedAt           DateTime              @default(now()) @map("received_at")
   processedAt          DateTime?             @map("processed_at")
   contentPurgedAt      DateTime?             @map("content_purged_at")
+  createdAt            DateTime              @default(now()) @map("created_at")
   updatedAt            DateTime              @updatedAt @map("updated_at")
 
   user                   User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -355,6 +356,8 @@ model IncomingMessage {
   @@unique([sourceId, telegramChannelId, telegramMessageId])
   @@index([telegramChannelId, telegramMessageId])
   @@index([incomingMediaGroupId])
+  @@index([createdAt])
+  @@index([receivedAt])
   @@index([status, receivedAt])
   @@index([contentPurgedAt, receivedAt])
   @@index([userId, status])
@@ -420,7 +423,7 @@ model Delivery {
   updatedAt                     DateTime       @updatedAt @map("updated_at")
 
   user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  incomingMessage     IncomingMessage      @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: NoAction)
+  incomingMessage     IncomingMessage      @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: Cascade)
   incomingMediaGroup  IncomingMediaGroup?  @relation(fields: [incomingMediaGroupId], references: [id], onDelete: SetNull)
   destination         Destination          @relation(fields: [destinationId, userId], references: [id, userId], onDelete: Cascade)
   translation         Translation?         @relation(fields: [translationId], references: [id], onDelete: SetNull)
@@ -431,6 +434,7 @@ model Delivery {
 
   @@unique([id, userId])
   @@unique([userId, incomingMessageId, destinationId])
+  @@index([createdAt])
   @@index([status, createdAt])
   @@index([status, claimedAt])
   @@index([translationId, status])
@@ -461,11 +465,13 @@ model DeliveryAttempt {
   durationMs        Int?                  @map("duration_ms")
   startedAt         DateTime              @default(now()) @map("started_at")
   completedAt       DateTime?             @map("completed_at")
+  createdAt         DateTime              @default(now()) @map("created_at")
 
   delivery    Delivery    @relation(fields: [deliveryId, userId], references: [id, userId], onDelete: Cascade)
   user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
   destination Destination @relation(fields: [destinationId, userId], references: [id, userId], onDelete: Cascade)
 
+  @@index([createdAt])
   @@index([deliveryId, attemptNumber])
   @@index([userId, startedAt(sort: Desc)])
   @@index([status, startedAt])
@@ -488,10 +494,11 @@ model DeliveryMediaItem {
 
   user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   delivery        Delivery        @relation(fields: [deliveryId, userId], references: [id, userId], onDelete: Cascade)
-  incomingMessage IncomingMessage @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: NoAction)
+  incomingMessage IncomingMessage @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: Cascade)
   translation     Translation?    @relation(fields: [translationId], references: [id], onDelete: SetNull)
 
   @@unique([deliveryId, incomingMessageId])
+  @@index([createdAt])
   @@index([deliveryId, itemOrder])
   @@index([incomingMessageId])
   @@index([translationId])
@@ -523,12 +530,13 @@ model MessageSyncMapping {
 
   user            User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   source          Source             @relation(fields: [sourceId, userId], references: [id, userId], onDelete: Cascade)
-  incomingMessage IncomingMessage    @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: NoAction)
+  incomingMessage IncomingMessage    @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: Cascade)
   delivery        Delivery           @relation(fields: [deliveryId, userId], references: [id, userId], onDelete: Cascade)
   destination     Destination        @relation(fields: [destinationId, userId], references: [id, userId], onDelete: Cascade)
   editSyncs       DeliveryEditSync[]
 
   @@unique([userId, incomingMessageId, destinationId])
+  @@index([createdAt])
   @@index([userId, sourceTelegramChannelId, sourceTelegramMessageId])
   @@index([deliveryId])
   @@index([destinationId])
@@ -558,13 +566,14 @@ model DeliveryEditSync {
   updatedAt                      DateTime       @updatedAt @map("updated_at")
 
   user            User                @relation(fields: [userId], references: [id], onDelete: Cascade)
-  incomingMessage IncomingMessage     @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: NoAction)
-  delivery        Delivery?           @relation(fields: [deliveryId], references: [id], onDelete: SetNull)
+  incomingMessage IncomingMessage     @relation(fields: [incomingMessageId, userId], references: [id, userId], onDelete: Cascade)
+  delivery        Delivery?           @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
   mapping         MessageSyncMapping? @relation(fields: [mappingId], references: [id], onDelete: SetNull)
   destination     Destination         @relation(fields: [destinationId, userId], references: [id, userId], onDelete: Cascade)
   translation     Translation?        @relation(fields: [translationId], references: [id], onDelete: SetNull)
 
   @@unique([userId, incomingMessageId, destinationId, editFingerprint])
+  @@index([createdAt])
   @@index([userId, incomingMessageId])
   @@index([translationId, status])
   @@index([status, createdAt])
@@ -618,10 +627,12 @@ model DeadLetterJob {
   failedAt       DateTime    @default(now()) @map("failed_at")
   resolvedAt     DateTime?   @map("resolved_at")
   resolutionNote String?     @map("resolution_note")
+  createdAt      DateTime    @default(now()) @map("created_at")
 
   user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([queue, jobId])
+  @@index([createdAt])
   @@index([failedAt(sort: Desc)])
   @@index([queue, resolvedAt])
   @@index([userId])

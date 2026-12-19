@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
+import { UnrecoverableError, Worker } from 'bullmq';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createRuntimeApplication, type RuntimeApplication } from '../../src/app.js';
 import { createLogger } from '../../src/config/logger.js';
@@ -23,28 +24,38 @@ import {
   PaymentProvider,
   TranslationStatus,
 } from '../../src/generated/prisma/client.js';
+import { createQueueRegistry, type QueueRegistry } from '../../src/queue/index.js';
 import {
   createMessageRetentionService,
   createRedisRetentionLock,
 } from '../../src/reliability/index.js';
+import {
+  createInMemoryDeliveryReceiptStore,
+  createRedisDeliveryReceiptStore,
+} from '../../src/services/distribution/delivery-receipt.store.js';
+import { createPipelineStageService } from '../../src/services/distribution/pipeline-stages.service.js';
 import { buildTranslationRedisCacheKey } from '../../src/translation/cache.js';
 
 const DATABASE_URL = process.env['DATABASE_URL'];
 const REDIS_URL = process.env['REDIS_URL'] || 'redis://127.0.0.1:6379';
-const HAS_LIVE_DEPS = Boolean(DATABASE_URL);
+const HAS_LIVE_DB = Boolean(DATABASE_URL);
 
 const HOUR_MS = 60 * 60 * 1_000;
 const RUN_ID = randomUUID().slice(0, 8);
 const RUN_SEED = parseInt(RUN_ID, 16) % 100_000;
+const QUEUE_PREFIX = `posta-test-ret-${RUN_ID}`;
 const LOCK_KEY = `posta:test:retention:${RUN_ID}:lock`;
 const TRANSLATION_CACHE_PREFIX = `posta:test:retention:${RUN_ID}:tr-cache:`;
+const RECEIPT_PREFIX = `posta:test:retention:${RUN_ID}:receipt:`;
 const PROVIDER_TAG = `openai:retention-test-${RUN_ID}`;
 
-describe.skipIf(!HAS_LIVE_DEPS)(
-  'Automatic 24-Hour Message Content Retention (Live Neon PostgreSQL + Redis Integration)',
+describe.skipIf(!HAS_LIVE_DB)(
+  'Comprehensive 24-Hour Database & Redis Cleanup System (Live PostgreSQL + Optional Redis/BullMQ Integration)',
   () => {
     const logger = createLogger({ nodeEnv: 'test', level: 'silent' });
     let app: RuntimeApplication;
+    let redisAvailable = false;
+    let queueRegistry: QueueRegistry | undefined;
     const createdUserIds: string[] = [];
 
     beforeAll(async () => {
@@ -64,11 +75,25 @@ describe.skipIf(!HAS_LIVE_DEPS)(
         enableMessageRetention: false,
       });
       await app.db.ping();
-      await app.redis.ping();
+
+      try {
+        const pong = await app.redis.ping(2_000);
+        redisAvailable = pong === 'PONG';
+      } catch {
+        redisAvailable = false;
+      }
+
+      if (redisAvailable) {
+        queueRegistry = createQueueRegistry(app.redis, logger, { prefix: QUEUE_PREFIX });
+      }
     }, 30_000);
 
     afterAll(async () => {
       try {
+        if (queueRegistry) {
+          await queueRegistry.close().catch(() => undefined);
+        }
+
         if (createdUserIds.length > 0) {
           await app.db.prisma.deadLetterJob.deleteMany({
             where: { userId: { in: createdUserIds } },
@@ -87,39 +112,47 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           });
         }
 
-        const redis = app.redis.getQueueConnection();
-        let cursor = '0';
-        do {
-          const [nextCursor, keys] = await redis.scan(
-            cursor,
-            'MATCH',
-            `posta:test:retention:${RUN_ID}:*`,
-            'COUNT',
-            200,
-          );
-          cursor = nextCursor;
-          if (keys.length > 0) {
-            await redis.del(...keys);
+        if (redisAvailable) {
+          const redis = app.redis.getQueueConnection();
+          for (const pattern of [`posta:test:retention:${RUN_ID}:*`, `${QUEUE_PREFIX}:*`]) {
+            let cursor = '0';
+            do {
+              const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
+              cursor = nextCursor;
+              if (keys.length > 0) {
+                await redis.del(...keys);
+              }
+            } while (cursor !== '0');
           }
-        } while (cursor !== '0');
+        }
       } finally {
-        await app.db.disconnect();
-        await app.redis.close();
+        await app.db.disconnect().catch(() => undefined);
+        if (redisAvailable) {
+          await app.redis.close().catch(() => undefined);
+        } else {
+          // Disconnect lazy ioredis socket cleanly without waiting for QUIT timeout.
+          try {
+            app.redis.getQueueConnection().disconnect();
+          } catch {
+            // Already closed.
+          }
+        }
       }
     }, 30_000);
 
-    it('verifies 24h boundary rules, translation + Redis deletion, financial & delivery history preservation, FK safety, active vs abandoned jobs, multi-replica lock, idempotency, restart, and idle scheduling', async () => {
+    it('verifies PostgreSQL 24h deletion of incoming messages, deliveries (delivered/failed/abandoned), and sub-records; preserves <24h data, active jobs, financial records, and configs; enforces PG advisory lock, idempotency, worker guards, restart, and idle scheduling', async () => {
       const prisma = app.db.prisma;
-      const redis = app.redis.getQueueConnection();
 
-      // Anchor controllable UTC clock far enough in the past/present for deterministic boundary testing
-      const now = new Date('2026-11-27T18:00:00.000Z');
-      const age23h59m = new Date(now.getTime() - 24 * HOUR_MS + 60_000);
-      const ageExact24h = new Date(now.getTime() - 24 * HOUR_MS);
-      const age26h = new Date(now.getTime() - 26 * HOUR_MS);
-      const age30h = new Date(now.getTime() - 30 * HOUR_MS);
+      // Deterministic controllable UTC clock (no waiting 24 real hours!)
+      const baseNowMs = Date.now();
+      const now = new Date(baseNowMs);
+      const age30m = new Date(baseNowMs - 30 * 60_000);
+      const age23h59m = new Date(baseNowMs - 24 * HOUR_MS + 60_000);
+      const ageExact24h = new Date(baseNowMs - 24 * HOUR_MS);
+      const age26h = new Date(baseNowMs - 26 * HOUR_MS);
+      const age30h = new Date(baseNowMs - 30 * HOUR_MS);
 
-      // --- Setup User, Settings, Source, Destination, Financial & Audit Records ---
+      // --- 1. Permanent Business, Channel, Financial & Security Records (30h old — MUST NEVER BE DELETED) ---
       const user = await app.repositories.users.upsertByTelegramUserId({
         telegramUserId: String(960_000_000 + RUN_SEED),
         username: `ret_user_${RUN_ID}`,
@@ -150,7 +183,6 @@ describe.skipIf(!HAS_LIVE_DEPS)(
         lastVerifiedAt: age30h,
       });
 
-      // Financial records (older than 24h — MUST ALL BE PRESERVED!)
       const paymentOrder = await prisma.paymentOrder.create({
         data: {
           orderNumber: `RET-ORD-${RUN_ID}`,
@@ -201,6 +233,17 @@ describe.skipIf(!HAS_LIVE_DEPS)(
         },
       });
 
+      const adminGrant = await prisma.adminCreditGrant.create({
+        data: {
+          userId: user.id,
+          initialCredits: 100,
+          remainingCredits: 100,
+          grantedBy: '10001',
+          reason: 'Retention test grant',
+          createdAt: age30h,
+        },
+      });
+
       const entitlement = await prisma.userEntitlement.create({
         data: {
           userId: user.id,
@@ -232,7 +275,7 @@ describe.skipIf(!HAS_LIVE_DEPS)(
         },
       });
 
-      // --- Test Case 1: Message YOUNGER than 24h (23h 59m old) -> MUST NOT BE DELETED ---
+      // --- 2. Fresh (<24h) IncomingMessage, Delivery (DELIVERED + PENDING), Attempt, Translation -> MUST REMAIN ---
       const freshMsg = await prisma.incomingMessage.create({
         data: {
           userId: user.id,
@@ -245,6 +288,7 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           payloadJson: { entities: [{ type: 'bold', offset: 0, length: 5 }], media: null },
           status: IncomingMessageStatus.PROCESSED,
           receivedAt: age23h59m,
+          createdAt: age23h59m,
           processedAt: age23h59m,
         },
       });
@@ -277,8 +321,46 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           deliveredAt: age23h59m,
         },
       });
+      const freshAttempt = await prisma.deliveryAttempt.create({
+        data: {
+          deliveryId: freshDelivery.id,
+          userId: user.id,
+          destinationId: destination.id,
+          attemptNumber: 1,
+          status: DeliveryAttemptStatus.SUCCEEDED,
+          telegramMessageId: '5001',
+          startedAt: age23h59m,
+          completedAt: age23h59m,
+          createdAt: age23h59m,
+        },
+      });
 
-      // --- Test Case 2: Message EXACTLY 24 hours old -> ELIGIBLE FOR DELETION ---
+      const freshPendingMsg = await prisma.incomingMessage.create({
+        data: {
+          userId: user.id,
+          sourceId: source.id,
+          telegramChannelId: source.telegramChannelId,
+          telegramMessageId: '10011',
+          messageType: IncomingMessageType.TEXT,
+          textContent: `Recent pending message ${RUN_ID}`,
+          contentFingerprint: `fp-fresh-pend-${RUN_ID}`,
+          status: IncomingMessageStatus.PROCESSING,
+          receivedAt: age30m,
+          createdAt: age30m,
+        },
+      });
+      const freshPendingDelivery = await prisma.delivery.create({
+        data: {
+          userId: user.id,
+          incomingMessageId: freshPendingMsg.id,
+          destinationId: destination.id,
+          idempotencyKey: `ret-del-fresh-pend-${RUN_ID}`,
+          status: DeliveryStatus.PENDING,
+          createdAt: age30m,
+        },
+      });
+
+      // --- 3. Exactly 24h Old IncomingMessage + Translation -> PERMANENTLY DELETED ---
       const exact24hMsg = await prisma.incomingMessage.create({
         data: {
           userId: user.id,
@@ -294,10 +376,10 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           },
           status: IncomingMessageStatus.PROCESSED,
           receivedAt: ageExact24h,
+          createdAt: ageExact24h,
           processedAt: ageExact24h,
         },
       });
-      // Translation created 2 minutes AFTER source message -> STILL deleted alongside source message!
       const exact24hTranslation = await prisma.translation.create({
         data: {
           sourceIncomingMessageId: exact24hMsg.id,
@@ -312,24 +394,8 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           createdAt: new Date(ageExact24h.getTime() + 120_000),
         },
       });
-      const exact24hRedisKey = buildTranslationRedisCacheKey(TRANSLATION_CACHE_PREFIX, {
-        contentFingerprint: exact24hTranslation.contentFingerprint,
-        configFingerprint: exact24hTranslation.configFingerprint,
-        targetLanguage: exact24hTranslation.targetLanguage,
-        provider: exact24hTranslation.provider,
-      });
-      await redis.set(
-        exact24hRedisKey,
-        JSON.stringify({
-          translatedContent: exact24hTranslation.translatedContent,
-          sourceLanguage: 'en',
-          sameLanguageBypass: false,
-        }),
-        'EX',
-        3_600,
-      );
 
-      // --- Test Case 3 & 6: Message OLDER than 24h (26h old) with delivered history, attempt, sync mapping, album, outbox, DLQ ---
+      // --- 4. Older than 24h (26h) Successful DELIVERED Delivery + ALL Sub-records + Credit Debit Ledger ---
       const oldMediaGroup = await prisma.incomingMediaGroup.create({
         data: {
           userId: user.id,
@@ -345,7 +411,6 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           createdAt: age26h,
         },
       });
-
       const oldMsg = await prisma.incomingMessage.create({
         data: {
           userId: user.id,
@@ -365,10 +430,10 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           },
           status: IncomingMessageStatus.PROCESSED,
           receivedAt: age26h,
+          createdAt: age26h,
           processedAt: age26h,
         },
       });
-
       const oldTranslation = await prisma.translation.create({
         data: {
           sourceIncomingMessageId: oldMsg.id,
@@ -383,8 +448,7 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           createdAt: age26h,
         },
       });
-
-      const oldDelivery = await prisma.delivery.create({
+      const oldDeliveredDelivery = await prisma.delivery.create({
         data: {
           userId: user.id,
           incomingMessageId: oldMsg.id,
@@ -403,10 +467,25 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           deliveredAt: age26h,
         },
       });
-
+      // Financial ledger debit referencing the old deliveryId — MUST BE PRESERVED after Delivery is deleted!
+      const oldDeliveryDebitTx = await prisma.creditTransaction.create({
+        data: {
+          userId: user.id,
+          type: CreditTransactionType.DELIVERY_DEBIT,
+          category: CreditCategory.LIFETIME_COMPLIMENTARY,
+          amount: -1,
+          balanceAfter: 1_999,
+          complimentaryBalanceAfter: 1_999,
+          purchasedBalanceAfter: 0,
+          idempotencyKey: `delivery-debit:${oldDeliveredDelivery.id}`,
+          deliveryId: oldDeliveredDelivery.id,
+          description: `Successful delivery debit (${oldDeliveredDelivery.id})`,
+          createdAt: age26h,
+        },
+      });
       const oldAttempt = await prisma.deliveryAttempt.create({
         data: {
-          deliveryId: oldDelivery.id,
+          deliveryId: oldDeliveredDelivery.id,
           userId: user.id,
           destinationId: destination.id,
           attemptNumber: 1,
@@ -415,15 +494,28 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           durationMs: 90,
           startedAt: age26h,
           completedAt: age26h,
+          createdAt: age26h,
         },
       });
-
+      const oldMediaItem = await prisma.deliveryMediaItem.create({
+        data: {
+          deliveryId: oldDeliveredDelivery.id,
+          userId: user.id,
+          incomingMessageId: oldMsg.id,
+          itemOrder: 0,
+          mediaKind: 'photo',
+          sourceTelegramMessageId: '1003',
+          destinationTelegramMessageId: '5003',
+          translationId: oldTranslation.id,
+          createdAt: age26h,
+        },
+      });
       const oldSyncMapping = await prisma.messageSyncMapping.create({
         data: {
           userId: user.id,
           sourceId: source.id,
           incomingMessageId: oldMsg.id,
-          deliveryId: oldDelivery.id,
+          deliveryId: oldDeliveredDelivery.id,
           destinationId: destination.id,
           sourceTelegramChannelId: source.telegramChannelId,
           sourceTelegramMessageId: oldMsg.telegramMessageId,
@@ -435,7 +527,19 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           createdAt: age26h,
         },
       });
-
+      const oldEditSync = await prisma.deliveryEditSync.create({
+        data: {
+          userId: user.id,
+          incomingMessageId: oldMsg.id,
+          deliveryId: oldDeliveredDelivery.id,
+          mappingId: oldSyncMapping.id,
+          destinationId: destination.id,
+          editFingerprint: `efp-stuck-${RUN_ID}`,
+          editVersion: 2,
+          status: EditSyncStatus.RETRYING,
+          createdAt: age26h,
+        },
+      });
       const oldOutbox = await prisma.outboxEvent.create({
         data: {
           queue: OutboxQueue.DELIVERIES,
@@ -443,15 +547,14 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           jobId: `ret-obx-old-${RUN_ID}`,
           dedupeKey: `ret-obx-old:${RUN_ID}`,
           aggregateType: 'Delivery',
-          aggregateId: oldDelivery.id,
+          aggregateId: oldDeliveredDelivery.id,
           userId: user.id,
-          payloadJson: { deliveryRecordId: oldDelivery.id, tempPayload: 'old' },
+          payloadJson: { deliveryRecordId: oldDeliveredDelivery.id },
           status: OutboxStatus.DISPATCHED,
           dispatchedAt: age26h,
           createdAt: age26h,
         },
       });
-
       const oldDlq = await prisma.deadLetterJob.create({
         data: {
           queue: OutboxQueue.TRANSLATIONS,
@@ -466,10 +569,78 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           attemptsMade: 5,
           maxAttempts: 5,
           failedAt: age26h,
+          createdAt: age26h,
         },
       });
 
-      // --- Test Case 7: Active in-flight job on a >=24h message -> MUST BE PROTECTED while active ---
+      // --- 5. Older than 24h FAILED Delivery + Abandoned RETRYING Delivery (with HELD CreditReservation) ---
+      const failedOldMsg = await prisma.incomingMessage.create({
+        data: {
+          userId: user.id,
+          sourceId: source.id,
+          telegramChannelId: source.telegramChannelId,
+          telegramMessageId: '1006',
+          messageType: IncomingMessageType.TEXT,
+          textContent: `Old failed post ${RUN_ID}`,
+          contentFingerprint: `fp-failed-old-${RUN_ID}`,
+          payloadJson: { entities: [] },
+          status: IncomingMessageStatus.PROCESSED,
+          receivedAt: age26h,
+          createdAt: age26h,
+          processedAt: age26h,
+        },
+      });
+      const failedOldDelivery = await prisma.delivery.create({
+        data: {
+          userId: user.id,
+          incomingMessageId: failedOldMsg.id,
+          destinationId: destination.id,
+          idempotencyKey: `ret-del-failed-old-${RUN_ID}`,
+          status: DeliveryStatus.FAILED,
+          attemptCount: 3,
+          lastError: 'Simulated 26h-old failure',
+          createdAt: age26h,
+        },
+      });
+
+      const abandonedMsg = await prisma.incomingMessage.create({
+        data: {
+          userId: user.id,
+          sourceId: source.id,
+          telegramChannelId: source.telegramChannelId,
+          telegramMessageId: '1005',
+          messageType: IncomingMessageType.TEXT,
+          textContent: `Abandoned retrying message ${RUN_ID}`,
+          contentFingerprint: `fp-abandoned-${RUN_ID}`,
+          payloadJson: { entities: [] },
+          status: IncomingMessageStatus.QUEUED,
+          receivedAt: age26h,
+          createdAt: age26h,
+        },
+      });
+      const abandonedDelivery = await prisma.delivery.create({
+        data: {
+          userId: user.id,
+          incomingMessageId: abandonedMsg.id,
+          destinationId: destination.id,
+          idempotencyKey: `ret-del-abandoned-${RUN_ID}`,
+          status: DeliveryStatus.RETRYING,
+          attemptCount: 4,
+          claimedAt: age26h,
+          createdAt: age26h,
+        },
+      });
+      const abandonedReservation = await prisma.creditReservation.create({
+        data: {
+          userId: user.id,
+          deliveryId: abandonedDelivery.id,
+          amount: 1,
+          status: CreditReservationStatus.HELD,
+          createdAt: age26h,
+        },
+      });
+
+      // --- 6. Active In-Flight Delivery (claimed 10s ago on a 26h message) -> MUST BE PROTECTED WHILE ACTIVE ---
       const activeMsg = await prisma.incomingMessage.create({
         data: {
           userId: user.id,
@@ -482,6 +653,7 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           payloadJson: { entities: [] },
           status: IncomingMessageStatus.PROCESSED,
           receivedAt: age26h,
+          createdAt: age26h,
           processedAt: age26h,
         },
       });
@@ -507,100 +679,17 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           idempotencyKey: `ret-del-active-${RUN_ID}`,
           status: DeliveryStatus.DELIVERING,
           attemptCount: 1,
-          // Claimed 10 seconds ago -> live worker actively sending right now!
-          claimedAt: new Date(now.getTime() - 10_000),
+          claimedAt: new Date(baseNowMs - 10_000),
           createdAt: age26h,
         },
       });
 
-      // --- Test Case 8: Stuck/abandoned job + failed delivery older than 24h -> EXPIRED, CANCELLED, CREDIT RELEASED, CONTENT PURGED ---
-      const abandonedMsg = await prisma.incomingMessage.create({
-        data: {
-          userId: user.id,
-          sourceId: source.id,
-          telegramChannelId: source.telegramChannelId,
-          telegramMessageId: '1005',
-          messageType: IncomingMessageType.TEXT,
-          textContent: `Abandoned retrying message ${RUN_ID}`,
-          contentFingerprint: `fp-abandoned-${RUN_ID}`,
-          payloadJson: { entities: [] },
-          status: IncomingMessageStatus.QUEUED,
-          receivedAt: age26h,
-        },
-      });
-      const abandonedDelivery = await prisma.delivery.create({
-        data: {
-          userId: user.id,
-          incomingMessageId: abandonedMsg.id,
-          destinationId: destination.id,
-          idempotencyKey: `ret-del-abandoned-${RUN_ID}`,
-          status: DeliveryStatus.RETRYING,
-          attemptCount: 4,
-          // Even if updated recently by a retry, immutable receivedAt (26h) enforces 24h retention!
-          claimedAt: age26h,
-          createdAt: age26h,
-        },
-      });
-      await prisma.creditReservation.create({
-        data: {
-          userId: user.id,
-          deliveryId: abandonedDelivery.id,
-          amount: 1,
-          status: CreditReservationStatus.HELD,
-          createdAt: age26h,
-        },
-      });
-
-      // Also an abandoned FAILED delivery (26h old) to verify manual retry is blocked after purge
-      const failedOldMsg = await prisma.incomingMessage.create({
-        data: {
-          userId: user.id,
-          sourceId: source.id,
-          telegramChannelId: source.telegramChannelId,
-          telegramMessageId: '1006',
-          messageType: IncomingMessageType.TEXT,
-          textContent: `Old failed post ${RUN_ID}`,
-          contentFingerprint: `fp-failed-old-${RUN_ID}`,
-          payloadJson: { entities: [] },
-          status: IncomingMessageStatus.PROCESSED,
-          receivedAt: age26h,
-          processedAt: age26h,
-        },
-      });
-      const failedOldDelivery = await prisma.delivery.create({
-        data: {
-          userId: user.id,
-          incomingMessageId: failedOldMsg.id,
-          destinationId: destination.id,
-          idempotencyKey: `ret-del-failed-old-${RUN_ID}`,
-          status: DeliveryStatus.FAILED,
-          attemptCount: 3,
-          lastError: 'Simulated 26h-old failure',
-          createdAt: age26h,
-        },
-      });
-      const abandonedEditSync = await prisma.deliveryEditSync.create({
-        data: {
-          userId: user.id,
-          incomingMessageId: oldMsg.id,
-          deliveryId: oldDelivery.id,
-          mappingId: oldSyncMapping.id,
-          destinationId: destination.id,
-          editFingerprint: `efp-stuck-${RUN_ID}`,
-          editVersion: 2,
-          status: EditSyncStatus.RETRYING,
-          createdAt: age26h,
-        },
-      });
-
-      // --- Execute Retention Cleanup with Controllable Clock + Real Redis Distributed Lock ---
+      // --- Execute Retention Cleanup Run #1 at `now` (using PostgreSQL advisory lock) ---
       const retentionService = createMessageRetentionService({
         prisma,
-        redisManager: app.redis,
         logger,
         entitlementService: app.entitlementService,
-        lockKey: LOCK_KEY,
-        translationCachePrefix: TRANSLATION_CACHE_PREFIX,
+        pgLockNamespace: LOCK_KEY,
         batchSize: 50,
         now: () => now,
       });
@@ -608,199 +697,166 @@ describe.skipIf(!HAS_LIVE_DEPS)(
       const run1 = await retentionService.runCleanupOnce();
       expect(run1.skippedDueToLock).toBe(false);
       expect(run1.failedDeletionCount).toBe(0);
-      expect(run1.activeProtectedCount).toBeGreaterThanOrEqual(2); // activeMsg + activeTranslation
-      expect(run1.breakdown.incomingMessagesPurged).toBeGreaterThanOrEqual(4); // exact24h, old, abandoned, failedOld
-      expect(run1.breakdown.translationsDeleted).toBeGreaterThanOrEqual(2); // exact24hTranslation + oldTranslation
-      expect(run1.breakdown.redisTranslationKeysDeleted).toBeGreaterThanOrEqual(1);
-      expect(run1.breakdown.outboxEventsDeleted).toBeGreaterThanOrEqual(1);
-      expect(run1.breakdown.deadLetterJobsDeleted).toBeGreaterThanOrEqual(1);
-      expect(run1.breakdown.incomingMediaGroupsDeleted).toBeGreaterThanOrEqual(1);
+      expect(run1.incomingMessagesDeleted).toBeGreaterThanOrEqual(4); // exact24h, old, failedOld, abandoned
+      expect(run1.deliveriesDeleted).toBeGreaterThanOrEqual(3); // oldDelivered, failedOld, abandoned
+      expect(run1.temporaryRecordsDeleted).toBeGreaterThanOrEqual(7); // translations, attempt, mediaItem, syncMapping, editSync, outbox, dlq, mediaGroup
+      expect(run1.activeProtectedCount).toBeGreaterThanOrEqual(3); // activeDelivery + activeTranslation + activeMsg
       expect(run1.stuckJobsExpired.deliveriesCancelled).toBeGreaterThanOrEqual(1);
-      expect(run1.stuckJobsExpired.editSyncsFailed).toBeGreaterThanOrEqual(1);
       expect(run1.stuckJobsExpired.creditReservationsReleased).toBeGreaterThanOrEqual(1);
 
-      // 1. Fresh (<24h) message & translation are UNTOUCHED
-      const freshMsgAfter = await prisma.incomingMessage.findUniqueOrThrow({
-        where: { id: freshMsg.id },
-      });
-      expect(freshMsgAfter.textContent).toBe(`Fresh message content ${RUN_ID}`);
-      expect(freshMsgAfter.payloadJson).not.toBeNull();
-      expect(freshMsgAfter.contentPurgedAt).toBeNull();
+      // 1 & 3. Fresh (<24h) incoming messages, deliveries, attempts, and translations REMAIN intact
+      expect(await prisma.incomingMessage.findUnique({ where: { id: freshMsg.id } })).not.toBeNull();
       expect(await prisma.translation.findUnique({ where: { id: freshTranslation.id } })).not.toBeNull();
-
-      // 2 & 4. Exact 24h message content, caption, media file_id, translation & Redis cache key are PERMANENTLY DELETED
-      const exact24hAfter = await prisma.incomingMessage.findUniqueOrThrow({
-        where: { id: exact24hMsg.id },
+      expect(await prisma.delivery.findUnique({ where: { id: freshDelivery.id } })).not.toBeNull();
+      expect(await prisma.deliveryAttempt.findUnique({ where: { id: freshAttempt.id } })).not.toBeNull();
+      expect(await prisma.incomingMessage.findUnique({ where: { id: freshPendingMsg.id } })).not.toBeNull();
+      const freshPendAfter = await prisma.delivery.findUniqueOrThrow({
+        where: { id: freshPendingDelivery.id },
       });
-      expect(exact24hAfter.textContent).toBeNull();
-      expect(exact24hAfter.captionContent).toBeNull();
-      expect(exact24hAfter.payloadJson).toBeNull();
-      expect(exact24hAfter.contentFingerprint).toBeNull();
-      expect(exact24hAfter.contentPurgedAt).toEqual(now);
+      expect(freshPendAfter.status).toBe(DeliveryStatus.PENDING);
+
+      // 2, 4, 5, 6. >=24h incoming messages, DELIVERED/FAILED/abandoned deliveries, sub-records PERMANENTLY DELETED
+      expect(await prisma.incomingMessage.findUnique({ where: { id: exact24hMsg.id } })).toBeNull();
       expect(await prisma.translation.findUnique({ where: { id: exact24hTranslation.id } })).toBeNull();
-      expect(await redis.get(exact24hRedisKey)).toBeNull();
 
-      // 3. Old (>24h) message content, translation, outbox, DLQ, and media group are PERMANENTLY DELETED
-      const oldMsgAfter = await prisma.incomingMessage.findUniqueOrThrow({
-        where: { id: oldMsg.id },
-      });
-      expect(oldMsgAfter.textContent).toBeNull();
-      expect(oldMsgAfter.captionContent).toBeNull();
-      expect(oldMsgAfter.payloadJson).toBeNull();
-      expect(oldMsgAfter.contentPurgedAt).toEqual(now);
+      expect(await prisma.incomingMessage.findUnique({ where: { id: oldMsg.id } })).toBeNull();
       expect(await prisma.translation.findUnique({ where: { id: oldTranslation.id } })).toBeNull();
+      expect(await prisma.delivery.findUnique({ where: { id: oldDeliveredDelivery.id } })).toBeNull();
+      expect(await prisma.deliveryAttempt.findUnique({ where: { id: oldAttempt.id } })).toBeNull();
+      expect(await prisma.deliveryMediaItem.findUnique({ where: { id: oldMediaItem.id } })).toBeNull();
+      expect(await prisma.messageSyncMapping.findUnique({ where: { id: oldSyncMapping.id } })).toBeNull();
+      expect(await prisma.deliveryEditSync.findUnique({ where: { id: oldEditSync.id } })).toBeNull();
+      expect(await prisma.incomingMediaGroup.findUnique({ where: { id: oldMediaGroup.id } })).toBeNull();
       expect(await prisma.outboxEvent.findUnique({ where: { id: oldOutbox.id } })).toBeNull();
       expect(await prisma.deadLetterJob.findUnique({ where: { id: oldDlq.id } })).toBeNull();
-      expect(
-        await prisma.incomingMediaGroup.findUnique({ where: { id: oldMediaGroup.id } }),
-      ).toBeNull();
 
-      // 5. Financial records, wallet balances, orders, webhooks, audit logs & channel configs remain UNTOUCHED
-      const entitlementAfter = await prisma.userEntitlement.findUniqueOrThrow({
-        where: { id: entitlement.id },
+      expect(await prisma.incomingMessage.findUnique({ where: { id: failedOldMsg.id } })).toBeNull();
+      expect(await prisma.delivery.findUnique({ where: { id: failedOldDelivery.id } })).toBeNull();
+
+      expect(await prisma.incomingMessage.findUnique({ where: { id: abandonedMsg.id } })).toBeNull();
+      expect(await prisma.delivery.findUnique({ where: { id: abandonedDelivery.id } })).toBeNull();
+
+      // Worker guard: attempting to execute a delivery whose DB record was permanently deleted fails cleanly as UnrecoverableError
+      const stages = createPipelineStageService({
+        prisma,
+        repositories: app.repositories,
+        deliveryReceiptStore: createInMemoryDeliveryReceiptStore(),
+        entitlementService: app.entitlementService,
+        logger,
       });
-      expect(entitlementAfter.lifetimeActive).toBe(true);
-      expect(entitlementAfter.creditBalance).toBe(2_000);
-      // Credit reservation for the abandoned delivery was released cleanly (1 -> 0)!
-      expect(entitlementAfter.reservedCreditBalance).toBe(0);
-      expect(await prisma.paymentOrder.findUnique({ where: { id: paymentOrder.id } })).not.toBeNull();
-      expect(
-        await prisma.paymentWebhookEvent.findUnique({ where: { id: webhookEvent.id } }),
-      ).not.toBeNull();
-      expect(await prisma.creditTransaction.findUnique({ where: { id: bonusTx.id } })).not.toBeNull();
-      expect(await prisma.adminAuditLog.findUnique({ where: { id: adminAudit.id } })).not.toBeNull();
-      expect(await prisma.source.findUnique({ where: { id: source.id } })).not.toBeNull();
-      expect(await prisma.destination.findUnique({ where: { id: destination.id } })).not.toBeNull();
+      await expect(
+        stages.executeDelivery(
+          {
+            deliveryRecordId: failedOldDelivery.id,
+            userId: user.id,
+            incomingPostId: failedOldMsg.id,
+            destinationChannelId: destination.id,
+            targetLanguage: 'es',
+            enqueuedAt: baseNowMs,
+          },
+          { jobId: `delivery__${failedOldDelivery.id}`, attemptsMade: 0, maxAttempts: 5 },
+        ),
+      ).rejects.toThrow(UnrecoverableError);
 
-      // 6. Delivery history metadata, attempts, sync mappings & statistics remain AVAILABLE (with ZERO message content!)
-      const oldDeliveryAfter = await prisma.delivery.findUniqueOrThrow({
-        where: { id: oldDelivery.id },
-      });
-      expect(oldDeliveryAfter.status).toBe(DeliveryStatus.DELIVERED);
-      expect(oldDeliveryAfter.telegramDestinationMessageId).toBe('5003');
-      expect(oldDeliveryAfter.translationId).toBeNull(); // detached via ON DELETE SET NULL
-      expect(oldDeliveryAfter.translationDurationMs).toBe(220);
-      expect(await prisma.deliveryAttempt.findUnique({ where: { id: oldAttempt.id } })).not.toBeNull();
-      const mappingAfter = await prisma.messageSyncMapping.findUniqueOrThrow({
-        where: { id: oldSyncMapping.id },
-      });
-      expect(mappingAfter.destinationTelegramMessageId).toBe('5003');
-      expect(mappingAfter.sourceTelegramMessageId).toBe('1003');
+      // 8. Active in-flight DB delivery, translation & incomingMessage are PROTECTED during active execution!
+      expect(await prisma.delivery.findUnique({ where: { id: activeDelivery.id } })).not.toBeNull();
+      expect(await prisma.incomingMessage.findUnique({ where: { id: activeMsg.id } })).not.toBeNull();
+      expect(await prisma.translation.findUnique({ where: { id: activeTranslation.id } })).not.toBeNull();
 
-      const historyPage = await app.repositories.deliveries.listPaginatedHistoryForUser({
-        userId: user.id,
-        page: 1,
-        pageSize: 10,
-      });
-      expect(historyPage.items.some((item) => item.id === oldDelivery.id)).toBe(true);
-      expect(historyPage.items.some((item) => item.id === freshDelivery.id)).toBe(true);
-
-      const userStats = await app.repositories.deliveries.getUserStatistics(user.id);
-      expect(userStats.successfulDeliveries).toBe(2);
-      // Counts freshDelivery (live translation), oldDelivery (purged translation preserved via
-      // translationDurationMs), AND protected activeDelivery (live translation still in flight).
-      expect(userStats.translationsPerformed).toBe(3);
-
-      // Manual retry on 26h-old FAILED delivery is strictly rejected with CONTENT_EXPIRED!
-      const retryExpired = await app.repositories.deliveries.prepareManualRetryForUser({
-        deliveryId: failedOldDelivery.id,
-        userId: user.id,
-      });
-      expect(retryExpired).toEqual({ ok: false, reason: 'CONTENT_EXPIRED' });
-
-      // Hardened FK (ON DELETE NO ACTION) prevents accidental cascade deletion of Delivery history!
-      await expect(prisma.incomingMessage.delete({ where: { id: oldMsg.id } })).rejects.toThrow();
-
-      // 7. Active in-flight delivery & its content/translation were PROTECTED during active execution
-      const activeMsgMidRun = await prisma.incomingMessage.findUniqueOrThrow({
-        where: { id: activeMsg.id },
-      });
-      expect(activeMsgMidRun.textContent).toBe(`In-flight active content ${RUN_ID}`);
-      expect(activeMsgMidRun.contentPurgedAt).toBeNull();
-      expect(
-        await prisma.translation.findUnique({ where: { id: activeTranslation.id } }),
-      ).not.toBeNull();
-
-      // Once the active delivery finishes (DELIVERED), the next cleanup sweep immediately purges it!
+      // Once the active delivery finishes (DELIVERED), the next cleanup sweep permanently deletes all 3!
       await prisma.delivery.update({
         where: { id: activeDelivery.id },
         data: {
           status: DeliveryStatus.DELIVERED,
           deliveredAt: now,
           telegramDestinationMessageId: '5004',
-          translationDurationMs: 150,
         },
       });
-      const runAfterActiveFinished = await retentionService.runCleanupOnce();
-      expect(runAfterActiveFinished.failedDeletionCount).toBe(0);
-      const activeMsgPurged = await prisma.incomingMessage.findUniqueOrThrow({
-        where: { id: activeMsg.id },
-      });
-      expect(activeMsgPurged.textContent).toBeNull();
-      expect(activeMsgPurged.contentPurgedAt).toEqual(now);
+      const runAfterActiveDone = await retentionService.runCleanupOnce();
+      expect(runAfterActiveDone.failedDeletionCount).toBe(0);
+      expect(await prisma.delivery.findUnique({ where: { id: activeDelivery.id } })).toBeNull();
+      expect(await prisma.incomingMessage.findUnique({ where: { id: activeMsg.id } })).toBeNull();
       expect(await prisma.translation.findUnique({ where: { id: activeTranslation.id } })).toBeNull();
-      const userStatsAfterActivePurge = await app.repositories.deliveries.getUserStatistics(user.id);
-      expect(userStatsAfterActivePurge.successfulDeliveries).toBe(3);
-      expect(userStatsAfterActivePurge.translationsPerformed).toBe(3);
 
-      // 8. Abandoned job was cleanly cancelled/failed and its content purged
-      const abandonedDeliveryAfter = await prisma.delivery.findUniqueOrThrow({
-        where: { id: abandonedDelivery.id },
+      // 9 & 10. ALL Financial, Credit, Payment, Audit, User & Channel Config Records REMAIN 100% UNTOUCHED!
+      const entitlementAfter = await prisma.userEntitlement.findUniqueOrThrow({
+        where: { id: entitlement.id },
       });
-      expect(abandonedDeliveryAfter.status).toBe(DeliveryStatus.CANCELLED);
-      const abandonedMsgAfter = await prisma.incomingMessage.findUniqueOrThrow({
-        where: { id: abandonedMsg.id },
+      expect(entitlementAfter.lifetimeActive).toBe(true);
+      expect(entitlementAfter.creditBalance).toBe(2_000);
+      expect(entitlementAfter.reservedCreditBalance).toBe(0); // cleanly released from abandonedDelivery!
+      const abandonedResAfter = await prisma.creditReservation.findUniqueOrThrow({
+        where: { id: abandonedReservation.id },
       });
-      expect(abandonedMsgAfter.status).toBe(IncomingMessageStatus.FAILED);
-      expect(abandonedMsgAfter.textContent).toBeNull();
-      expect(abandonedMsgAfter.contentPurgedAt).toEqual(now);
-      const abandonedEditAfter = await prisma.deliveryEditSync.findUniqueOrThrow({
-        where: { id: abandonedEditSync.id },
-      });
-      expect(abandonedEditAfter.status).toBe(EditSyncStatus.FAILED);
-      expect(abandonedEditAfter.errorCode).toBe('RETENTION_EXPIRED');
+      expect(abandonedResAfter.status).toBe(CreditReservationStatus.RELEASED);
+      expect(await prisma.paymentOrder.findUnique({ where: { id: paymentOrder.id } })).not.toBeNull();
+      expect(
+        await prisma.paymentWebhookEvent.findUnique({ where: { id: webhookEvent.id } }),
+      ).not.toBeNull();
+      expect(await prisma.creditTransaction.findUnique({ where: { id: bonusTx.id } })).not.toBeNull();
+      expect(
+        await prisma.creditTransaction.findUnique({ where: { id: oldDeliveryDebitTx.id } }),
+      ).not.toBeNull();
+      expect(await prisma.adminCreditGrant.findUnique({ where: { id: adminGrant.id } })).not.toBeNull();
+      expect(await prisma.adminAuditLog.findUnique({ where: { id: adminAudit.id } })).not.toBeNull();
+      expect(await prisma.user.findUnique({ where: { id: user.id } })).not.toBeNull();
+      expect(await prisma.userSettings.findUnique({ where: { userId: user.id } })).not.toBeNull();
+      expect(await prisma.source.findUnique({ where: { id: source.id } })).not.toBeNull();
+      expect(await prisma.destination.findUnique({ where: { id: destination.id } })).not.toBeNull();
 
-      // 9. Multi-replica real Redis distributed lock test: holding the Redis lock prevents second replica from running
-      const replicaLock = createRedisRetentionLock({
-        redisManager: app.redis,
-        lockKey: LOCK_KEY,
-        logger,
+      // 11. Duplicate cleanup executions are idempotent and produce zero errors
+      const idempotent1 = await retentionService.runCleanupOnce();
+      const idempotent2 = await retentionService.runCleanupOnce();
+      expect(idempotent1.failedDeletionCount).toBe(0);
+      expect(idempotent2.failedDeletionCount).toBe(0);
+      expect(idempotent2.recordsDeleted).toBe(0);
+
+      // 12. Multi-replica PostgreSQL transaction advisory lock prevents conflicting runs across replicas!
+      const pgOnlyLockKey = `posta:test:pg-advisory:${RUN_ID}`;
+      let releasePgLock!: () => void;
+      const pgLockHold = new Promise<void>((resolve) => {
+        releasePgLock = resolve;
       });
-      const heldToken = await replicaLock.acquire(30_000);
-      expect(heldToken).not.toBeNull();
+      let notifyPgLockAcquired!: () => void;
+      const pgLockAcquiredPromise = new Promise<void>((resolve) => {
+        notifyPgLockAcquired = resolve;
+      });
+
+      const pgHolderPromise = prisma.$transaction(
+        async (tx) => {
+          const res = await tx.$queryRaw<Array<{ readonly acquired: boolean }>>`
+            SELECT pg_try_advisory_xact_lock(hashtext(${pgOnlyLockKey})) AS acquired
+          `;
+          expect(res[0]?.acquired).toBe(true);
+          notifyPgLockAcquired();
+          await pgLockHold;
+        },
+        { maxWait: 10_000, timeout: 25_000 },
+      );
+
+      await pgLockAcquiredPromise;
       try {
-        const secondReplica = createMessageRetentionService({
+        const pgReplica2 = createMessageRetentionService({
           prisma,
-          redisManager: app.redis,
           logger,
-          lockKey: LOCK_KEY,
+          pgLockNamespace: pgOnlyLockKey,
           now: () => now,
         });
-        const blockedRun = await secondReplica.runCleanupOnce();
-        expect(blockedRun.skippedDueToLock).toBe(true);
-        expect(blockedRun.failedDeletionCount).toBe(0);
+        const pgBlocked = await pgReplica2.runCleanupOnce();
+        expect(pgBlocked.skippedDueToLock).toBe(true);
+        expect(pgBlocked.failedDeletionCount).toBe(0);
       } finally {
-        if (heldToken) {
-          await replicaLock.release(heldToken);
-        }
+        releasePgLock();
+        await pgHolderPromise;
       }
 
-      // 10. Running cleanup repeatedly is idempotent and produces zero errors
-      const idempotentRun1 = await retentionService.runCleanupOnce();
-      const idempotentRun2 = await retentionService.runCleanupOnce();
-      expect(idempotentRun1.failedDeletionCount).toBe(0);
-      expect(idempotentRun2.failedDeletionCount).toBe(0);
-      expect(idempotentRun2.recordsDeleted).toBe(0);
-
-      // 11 & 12. Cleanup works after restart AND while idle (no new Telegram messages)
-      // Advance clock by 2 minutes so `freshMsg` (23h59m at `now`) crosses the 24h boundary!
-      const restartedNow = new Date(now.getTime() + 2 * 60_000);
+      // 13 & 14. Cleanup continues after application restart AND works without incoming Telegram traffic!
+      // Advance controllable clock by 2 minutes so `freshMsg` + `freshDelivery` (23h59m at `now`) cross 24h!
+      const restartedNow = new Date(baseNowMs + 2 * 60_000);
       const restartedService = createMessageRetentionService({
         prisma,
-        redisManager: app.redis,
         logger,
-        lockKey: LOCK_KEY,
-        translationCachePrefix: TRANSLATION_CACHE_PREFIX,
+        pgLockNamespace: LOCK_KEY,
         intervalMs: 250,
         initialDelayMs: 0,
         now: () => restartedNow,
@@ -816,19 +872,227 @@ describe.skipIf(!HAS_LIVE_DEPS)(
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
         expect(restartedService.getStatus().lastSuccessfulCleanupAt).not.toBeNull();
-
-        const freshMsgNowPurged = await prisma.incomingMessage.findUniqueOrThrow({
-          where: { id: freshMsg.id },
-        });
-        expect(freshMsgNowPurged.textContent).toBeNull();
-        expect(freshMsgNowPurged.payloadJson).toBeNull();
-        expect(freshMsgNowPurged.contentPurgedAt).not.toBeNull();
-        expect(
-          await prisma.translation.findUnique({ where: { id: freshTranslation.id } }),
-        ).toBeNull();
+        expect(await prisma.delivery.findUnique({ where: { id: freshDelivery.id } })).toBeNull();
+        expect(await prisma.deliveryAttempt.findUnique({ where: { id: freshAttempt.id } })).toBeNull();
+        expect(await prisma.incomingMessage.findUnique({ where: { id: freshMsg.id } })).toBeNull();
+        expect(await prisma.translation.findUnique({ where: { id: freshTranslation.id } })).toBeNull();
       } finally {
         await restartedService.stop();
       }
     }, 120_000);
+
+    it('verifies live Redis + BullMQ completed/failed job cleanup, active job protection, Redis cache/receipt cleanup, and Redis replica lock when Redis is reachable', async () => {
+      if (!redisAvailable || !queueRegistry) {
+        return;
+      }
+
+      const prisma = app.db.prisma;
+      const redis = app.redis.getQueueConnection();
+      const receiptStore = createRedisDeliveryReceiptStore(app.redis, logger, {
+        prefix: RECEIPT_PREFIX,
+      });
+      const baseNowMs = Date.now();
+      const age26h = new Date(baseNowMs - 26 * HOUR_MS);
+
+      const user = await app.repositories.users.upsertByTelegramUserId({
+        telegramUserId: String(961_000_000 + RUN_SEED),
+        username: `ret_redis_user_${RUN_ID}`,
+        firstName: 'RedisRetentionTester',
+      });
+      createdUserIds.push(user.id);
+
+      const source = await app.repositories.sources.registerActiveForUser({
+        userId: user.id,
+        telegramChannelId: String(-1009611000000 - RUN_SEED),
+        title: 'Redis Retention Source',
+        verifiedAt: age26h,
+      });
+      const destination = await app.repositories.destinations.createForUser({
+        userId: user.id,
+        telegramChannelId: String(-1009612000000 - RUN_SEED),
+        title: 'Redis Retention Dest',
+        targetLanguage: 'es',
+        botCanPost: true,
+        lastVerifiedAt: age26h,
+      });
+
+      const oldMsg = await prisma.incomingMessage.create({
+        data: {
+          userId: user.id,
+          sourceId: source.id,
+          telegramChannelId: source.telegramChannelId,
+          telegramMessageId: '3001',
+          messageType: IncomingMessageType.TEXT,
+          textContent: `Redis old text ${RUN_ID}`,
+          contentFingerprint: `fp-redis-old-${RUN_ID}`,
+          status: IncomingMessageStatus.PROCESSED,
+          receivedAt: age26h,
+          createdAt: age26h,
+        },
+      });
+      const oldTr = await prisma.translation.create({
+        data: {
+          sourceIncomingMessageId: oldMsg.id,
+          contentFingerprint: `fp-redis-old-${RUN_ID}`,
+          configFingerprint: 'default',
+          targetLanguage: 'es',
+          translatedContent: `Texto viejo ${RUN_ID}`,
+          provider: PROVIDER_TAG,
+          status: TranslationStatus.COMPLETED,
+          createdAt: age26h,
+        },
+      });
+      const oldDel = await prisma.delivery.create({
+        data: {
+          userId: user.id,
+          incomingMessageId: oldMsg.id,
+          destinationId: destination.id,
+          translationId: oldTr.id,
+          idempotencyKey: `ret-redis-del-${RUN_ID}`,
+          status: DeliveryStatus.DELIVERED,
+          telegramDestinationMessageId: '7001',
+          createdAt: age26h,
+          deliveredAt: age26h,
+        },
+      });
+      const trRedisKey = buildTranslationRedisCacheKey(TRANSLATION_CACHE_PREFIX, {
+        contentFingerprint: oldTr.contentFingerprint,
+        configFingerprint: oldTr.configFingerprint,
+        targetLanguage: oldTr.targetLanguage,
+        provider: oldTr.provider,
+      });
+      await redis.set(trRedisKey, JSON.stringify({ translatedContent: 'cached', sourceLanguage: 'en', sameLanguageBypass: false }), 'EX', 3_600);
+      await receiptStore.save({
+        deliveryId: oldDel.id,
+        telegramDestinationMessageId: '7001',
+        attemptToken: 'tok-r',
+        deliveredAt: age26h.toISOString(),
+      });
+
+      let releaseActiveJob!: () => void;
+      const activeJobHold = new Promise<void>((resolve) => {
+        releaseActiveJob = resolve;
+      });
+      let notifyActiveJobStarted!: () => void;
+      const activeJobStarted = new Promise<void>((resolve) => {
+        notifyActiveJobStarted = resolve;
+      });
+
+      const workerConn = app.redis.createWorkerConnection(`ret-test-${RUN_ID}`);
+      const testWorker = new Worker(
+        queueRegistry.deliveries.name,
+        async (job) => {
+          if (job.id === `ret-active-job-${RUN_ID}`) {
+            notifyActiveJobStarted();
+            await activeJobHold;
+            return { ok: true };
+          }
+          if (job.id === `ret-fail-job-${RUN_ID}`) {
+            throw new Error('Simulated permanent failure');
+          }
+          return { ok: true };
+        },
+        { connection: workerConn, prefix: QUEUE_PREFIX, concurrency: 3 },
+      );
+
+      try {
+        await testWorker.waitUntilReady();
+
+        const completedJob = await queueRegistry.enqueueDelivery(
+          {
+            deliveryRecordId: `bull-done-${RUN_ID}`,
+            userId: user.id,
+            incomingPostId: oldMsg.id,
+            destinationChannelId: destination.id,
+            targetLanguage: 'es',
+            enqueuedAt: baseNowMs,
+          },
+          { jobId: `ret-done-job-${RUN_ID}`, attempts: 1 },
+        );
+        const failedJob = await queueRegistry.enqueueDelivery(
+          {
+            deliveryRecordId: `bull-fail-${RUN_ID}`,
+            userId: user.id,
+            incomingPostId: oldMsg.id,
+            destinationChannelId: destination.id,
+            targetLanguage: 'es',
+            enqueuedAt: baseNowMs,
+          },
+          { jobId: `ret-fail-job-${RUN_ID}`, attempts: 1 },
+        );
+        const activeJob = await queueRegistry.enqueueDelivery(
+          {
+            deliveryRecordId: `bull-active-${RUN_ID}`,
+            userId: user.id,
+            incomingPostId: `active-im-${RUN_ID}`,
+            destinationChannelId: destination.id,
+            targetLanguage: 'es',
+            enqueuedAt: baseNowMs,
+          },
+          { jobId: `ret-active-job-${RUN_ID}`, attempts: 1 },
+        );
+
+        const completedJobId = completedJob.id ?? `ret-done-job-${RUN_ID}`;
+        const failedJobId = failedJob.id ?? `ret-fail-job-${RUN_ID}`;
+        const activeJobId = activeJob.id ?? `ret-active-job-${RUN_ID}`;
+
+        await activeJobStarted;
+        const waitDeadline = Date.now() + 10_000;
+        while (Date.now() < waitDeadline) {
+          const [cState, fState] = await Promise.all([
+            queueRegistry.deliveries.getJob(completedJobId).then((j) => j?.getState()),
+            queueRegistry.deliveries.getJob(failedJobId).then((j) => j?.getState()),
+          ]);
+          if (cState === 'completed' && fState === 'failed') break;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+
+        const service = createMessageRetentionService({
+          prisma,
+          redisManager: app.redis,
+          queueRegistry,
+          logger,
+          lockKey: LOCK_KEY,
+          translationCachePrefix: TRANSLATION_CACHE_PREFIX,
+          deliveryReceiptPrefix: RECEIPT_PREFIX,
+          now: () => new Date(baseNowMs + 25 * HOUR_MS),
+        });
+
+        const res = await service.runCleanupOnce();
+        expect(res.failedDeletionCount).toBe(0);
+        expect(res.breakdown.redisTranslationKeysDeleted).toBeGreaterThanOrEqual(1);
+        expect(res.breakdown.redisDeliveryReceiptsDeleted).toBeGreaterThanOrEqual(1);
+        expect(res.breakdown.redisCompletedJobsRemoved).toBeGreaterThanOrEqual(1);
+        expect(res.breakdown.redisFailedJobsRemoved).toBeGreaterThanOrEqual(1);
+        expect(await redis.get(trRedisKey)).toBeNull();
+        expect(await receiptStore.get(oldDel.id)).toBeNull();
+        expect(await queueRegistry.deliveries.getJob(completedJobId)).toBeNull();
+        expect(await queueRegistry.deliveries.getJob(failedJobId)).toBeNull();
+        // Active BullMQ job is NEVER prematurely removed!
+        const activeAfter = await queueRegistry.deliveries.getJob(activeJobId);
+        expect(activeAfter).not.toBeNull();
+        expect(await activeAfter?.getState()).toBe('active');
+
+        // Multi-replica Redis lock contention test
+        const replicaLock = createRedisRetentionLock({
+          redisManager: app.redis,
+          lockKey: LOCK_KEY,
+          logger,
+        });
+        const heldToken = await replicaLock.acquire(30_000);
+        expect(heldToken).not.toBeNull();
+        try {
+          const blocked = await service.runCleanupOnce();
+          expect(blocked.skippedDueToLock).toBe(true);
+          expect(blocked.failedDeletionCount).toBe(0);
+        } finally {
+          if (heldToken) await replicaLock.release(heldToken);
+        }
+      } finally {
+        releaseActiveJob();
+        await testWorker.close().catch(() => undefined);
+        await app.redis.releaseConnection(workerConn).catch(() => undefined);
+      }
+    }, 60_000);
   },
 );

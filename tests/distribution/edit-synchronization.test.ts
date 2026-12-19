@@ -80,6 +80,7 @@ function makeIncoming(overrides: Partial<IncomingMessage> = {}): IncomingMessage
     receivedAt: new Date(),
     processedAt: new Date(),
     contentPurgedAt: null,
+    createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,
   };

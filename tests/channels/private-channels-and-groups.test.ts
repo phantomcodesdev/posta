@@ -437,6 +437,7 @@ function createFullHarness() {
       receivedAt: now,
       processedAt: null,
       contentPurgedAt: null,
+      createdAt: now,
       updatedAt: now,
     };
   };

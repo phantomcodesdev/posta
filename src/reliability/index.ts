@@ -57,9 +57,11 @@ export {
   type WebhookAlertSinkOptions,
 } from './alert-monitor.js';
 export {
+  DEFAULT_PG_ADVISORY_LOCK_NAMESPACE,
   MAX_CLEANUP_INTERVAL_MS,
   STRICT_MESSAGE_RETENTION_HOURS,
   STRICT_MESSAGE_RETENTION_MS,
+  computeBullMqCleanGraceMs,
   computeRetentionCutoffUtc,
   createMessageRetentionService,
   createRedisRetentionLock,

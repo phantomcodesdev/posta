@@ -179,6 +179,8 @@ export function createIncomingMessageRepository(
               sourcePublishedAt: input.sourcePublishedAt ?? null,
               sourceEditedAt: input.sourceEditedAt ?? null,
               status: IncomingMessageStatus.RECEIVED,
+              receivedAt: now,
+              createdAt: now,
             },
           });
 
@@ -265,6 +267,8 @@ export function createIncomingMessageRepository(
             sourcePublishedAt: input.sourcePublishedAt ?? null,
             sourceEditedAt: input.sourceEditedAt ?? null,
             status: IncomingMessageStatus.RECEIVED,
+            receivedAt: now,
+            createdAt: now,
           },
         });
 
@@ -506,6 +510,7 @@ export function createIncomingMessageRepository(
           source_published_at,
           source_edited_at,
           received_at,
+          created_at,
           updated_at
         )
         SELECT
@@ -525,6 +530,7 @@ export function createIncomingMessageRepository(
           'RECEIVED'::"IncomingMessageStatus",
           r.source_published_at,
           r.source_edited_at,
+          ${now},
           ${now},
           ${now}
         FROM rows_in r
@@ -817,6 +823,9 @@ export function createIncomingMessageRepository(
         where: {
           status: IncomingMessageStatus.RECEIVED,
           contentPurgedAt: null,
+          createdAt: {
+            gt: retentionCutoff,
+          },
           receivedAt: {
             lte: staleBefore,
             gt: retentionCutoff,

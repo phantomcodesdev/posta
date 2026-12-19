@@ -2,6 +2,7 @@ import {
   UnrecoverableError,
   Worker,
   type Job,
+  type KeepJobs,
   type RateLimiterOptions,
   type WorkerOptions,
 } from 'bullmq';
@@ -57,6 +58,8 @@ export interface CreateManagedWorkerOptions<TData, TResult> {
   readonly lockDurationMs?: number;
   readonly stalledIntervalMs?: number;
   readonly maxStalledCount?: number;
+  readonly removeOnComplete?: KeepJobs;
+  readonly removeOnFail?: KeepJobs;
   readonly prefix?: string;
   readonly autorun?: boolean;
   readonly onTerminalFailure?: (info: TerminalJobFailureInfo<TData>) => Promise<void> | void;
@@ -99,6 +102,14 @@ export function createManagedWorker<TData, TResult>(
 
   if (options.limiter) {
     workerOptions.limiter = options.limiter;
+  }
+
+  if (options.removeOnComplete) {
+    workerOptions.removeOnComplete = options.removeOnComplete;
+  }
+
+  if (options.removeOnFail) {
+    workerOptions.removeOnFail = options.removeOnFail;
   }
 
   if (options.prefix) {

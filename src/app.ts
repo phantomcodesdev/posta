@@ -627,6 +627,7 @@ export function createRuntimeApplication(
       ? {
           lockKey: `${options.queuePrefix}:message-retention:lock`,
           translationCachePrefix: `${options.queuePrefix}:translation-cache:`,
+          deliveryReceiptPrefix: `${options.queuePrefix}:delivery-receipt:`,
         }
       : {}),
     enabled:

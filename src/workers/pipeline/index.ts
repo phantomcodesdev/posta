@@ -293,6 +293,8 @@ export function createPipelineOrchestrator(
       lockDurationMs: incomingPolicy.lockDurationMs,
       stalledIntervalMs: incomingPolicy.stalledIntervalMs,
       maxStalledCount: incomingPolicy.maxStalledCount,
+      removeOnComplete: incomingPolicy.removeOnCompletePolicy,
+      removeOnFail: incomingPolicy.removeOnFailPolicy,
       autorun: false,
       ...(options.queuePrefix ? { prefix: options.queuePrefix } : {}),
       ...(options.performanceMetrics
@@ -346,6 +348,8 @@ export function createPipelineOrchestrator(
       lockDurationMs: distributionPolicy.lockDurationMs,
       stalledIntervalMs: distributionPolicy.stalledIntervalMs,
       maxStalledCount: distributionPolicy.maxStalledCount,
+      removeOnComplete: distributionPolicy.removeOnCompletePolicy,
+      removeOnFail: distributionPolicy.removeOnFailPolicy,
       autorun: false,
       ...(options.queuePrefix ? { prefix: options.queuePrefix } : {}),
       ...(options.performanceMetrics
@@ -391,6 +395,8 @@ export function createPipelineOrchestrator(
       lockDurationMs: translationPolicy.lockDurationMs,
       stalledIntervalMs: translationPolicy.stalledIntervalMs,
       maxStalledCount: translationPolicy.maxStalledCount,
+      removeOnComplete: translationPolicy.removeOnCompletePolicy,
+      removeOnFail: translationPolicy.removeOnFailPolicy,
       autorun: false,
       ...(options.queuePrefix ? { prefix: options.queuePrefix } : {}),
       ...(options.performanceMetrics
@@ -450,6 +456,8 @@ export function createPipelineOrchestrator(
       lockDurationMs: deliveryPolicy.lockDurationMs,
       stalledIntervalMs: deliveryPolicy.stalledIntervalMs,
       maxStalledCount: deliveryPolicy.maxStalledCount,
+      removeOnComplete: deliveryPolicy.removeOnCompletePolicy,
+      removeOnFail: deliveryPolicy.removeOnFailPolicy,
       autorun: false,
       ...(options.queuePrefix ? { prefix: options.queuePrefix } : {}),
       ...(options.performanceMetrics

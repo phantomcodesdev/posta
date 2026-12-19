@@ -10,6 +10,7 @@ import {
   type PrismaClient,
   type Translation,
 } from '../generated/prisma/client.js';
+import { computeRetentionCutoffUtc } from '../reliability/message-retention.service.js';
 import type { TelegramId } from '../types/index.js';
 import { NotFoundError } from '../utils/errors.js';
 
@@ -468,12 +469,14 @@ export function createMessageSyncRepository(prisma: PrismaClient): MessageSyncRe
       staleBefore: Date,
       limit = 100,
     ): Promise<PendingEditSyncWithDestination[]> {
+      const retentionCutoff = computeRetentionCutoffUtc();
       return prisma.deliveryEditSync.findMany({
         where: {
           status: EditSyncStatus.PENDING,
-          createdAt: { lte: staleBefore },
+          createdAt: { lte: staleBefore, gt: retentionCutoff },
           incomingMessage: {
             contentPurgedAt: null,
+            createdAt: { gt: retentionCutoff },
           },
           translation: {
             status: TranslationStatus.COMPLETED,
@@ -497,12 +500,15 @@ export function createMessageSyncRepository(prisma: PrismaClient): MessageSyncRe
       staleBefore: Date,
       limit = 100,
     ): Promise<PendingEditSyncWithDestination[]> {
+      const retentionCutoff = computeRetentionCutoffUtc();
       const stale = await prisma.deliveryEditSync.findMany({
         where: {
           status: EditSyncStatus.SYNCING,
+          createdAt: { gt: retentionCutoff },
           updatedAt: { lte: staleBefore },
           incomingMessage: {
             contentPurgedAt: null,
+            createdAt: { gt: retentionCutoff },
           },
         },
         orderBy: { updatedAt: 'asc' },

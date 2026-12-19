@@ -525,6 +525,7 @@ function hydrateIncomingMessageJson(raw: Record<string, unknown>): IncomingMessa
     receivedAt: hydrateUtcDate(raw['receivedAt']),
     processedAt: hydrateNullableUtcDate(raw['processedAt']),
     contentPurgedAt: hydrateNullableUtcDate(raw['contentPurgedAt']),
+    createdAt: hydrateUtcDate(raw['createdAt'] ?? raw['receivedAt']),
     updatedAt: hydrateUtcDate(raw['updatedAt']),
   };
 }
@@ -761,6 +762,7 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
               'receivedAt', im.received_at AT TIME ZONE 'UTC',
               'processedAt', im.processed_at AT TIME ZONE 'UTC',
               'contentPurgedAt', im.content_purged_at AT TIME ZONE 'UTC',
+              'createdAt', im.created_at AT TIME ZONE 'UTC',
               'updatedAt', im.updated_at AT TIME ZONE 'UTC'
             )
           END AS "incomingMessage",
@@ -849,7 +851,8 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
             job_id,
             attempt_token,
             status,
-            started_at
+            started_at,
+            created_at
           )
           SELECT
             ${attemptId},
@@ -860,6 +863,7 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
             ${input.jobId ?? null},
             ${input.attemptToken},
             'STARTED'::"DeliveryAttemptStatus",
+            ${now},
             ${now}
           FROM claimed c
           RETURNING id, attempt_number
@@ -1449,8 +1453,10 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
           status: DeliveryStatus.DELIVERING,
           externalSendStartedAt: null,
           claimedAt: { lte: staleBefore },
+          createdAt: { gt: retentionCutoff },
           incomingMessage: {
             contentPurgedAt: null,
+            createdAt: { gt: retentionCutoff },
             receivedAt: { gt: retentionCutoff },
           },
         },
@@ -1511,9 +1517,10 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
       return prisma.delivery.findMany({
         where: {
           status: DeliveryStatus.PENDING,
-          createdAt: { lte: staleBefore },
+          createdAt: { lte: staleBefore, gt: retentionCutoff },
           incomingMessage: {
             contentPurgedAt: null,
+            createdAt: { gt: retentionCutoff },
             receivedAt: { gt: retentionCutoff },
           },
           translation: {
@@ -1539,9 +1546,10 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
       return prisma.delivery.findMany({
         where: {
           status: { in: [DeliveryStatus.PENDING, DeliveryStatus.RETRYING] },
-          createdAt: { lte: staleBefore },
+          createdAt: { lte: staleBefore, gt: retentionCutoff },
           incomingMessage: {
             contentPurgedAt: null,
+            createdAt: { gt: retentionCutoff },
             receivedAt: { gt: retentionCutoff },
           },
         },
@@ -1986,7 +1994,7 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
           where: { id: input.deliveryId, userId: input.userId },
           include: {
             user: { select: { status: true } },
-            incomingMessage: { select: { receivedAt: true, contentPurgedAt: true } },
+            incomingMessage: { select: { createdAt: true, receivedAt: true, contentPurgedAt: true } },
             destination: true,
             translation: true,
             mediaItems: {
@@ -2033,6 +2041,8 @@ export function createDeliveryRepository(prisma: PrismaClient): DeliveryReposito
         // Strict 24-hour retention guard: never allow retries to bypass content expiry.
         if (
           delivery.incomingMessage.contentPurgedAt !== null ||
+          isMessageContentExpired(delivery.createdAt) ||
+          isMessageContentExpired(delivery.incomingMessage.createdAt) ||
           isMessageContentExpired(delivery.incomingMessage.receivedAt)
         ) {
           return { ok: false, reason: 'CONTENT_EXPIRED' };

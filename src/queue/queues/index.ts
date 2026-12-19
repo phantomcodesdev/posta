@@ -23,7 +23,7 @@ import {
   type UserDistributionJobData,
   type UserDistributionJobResult,
 } from '../jobs/job-types.js';
-import { QUEUE_POLICIES } from './queue-config.js';
+import { MAX_QUEUE_EVENT_STREAM_LENGTH, QUEUE_POLICIES } from './queue-config.js';
 
 export interface CreateQueueRegistryOptions {
   readonly prefix?: string;
@@ -73,6 +73,11 @@ function createTypedQueue<TData, TResult>(
   const queueOptions: QueueOptions = {
     connection: connectionManager.getQueueConnection(),
     defaultJobOptions: policy.defaultJobOptions,
+    streams: {
+      events: {
+        maxLen: MAX_QUEUE_EVENT_STREAM_LENGTH,
+      },
+    },
   };
 
   if (prefix) {

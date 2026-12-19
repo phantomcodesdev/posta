@@ -65,6 +65,7 @@ import {
   TranslationRateLimitedSignal,
   classifyFailure,
   computeNextRetryAt,
+  computeRetentionCutoffUtc,
   computeRetryDelayMs,
   isMessageContentExpired,
   logDeliveryOperation,
@@ -242,6 +243,23 @@ const PIPELINE_TX_OPTIONS = {
 } as const;
 
 const DEFAULT_MAX_RATE_LIMIT_ATTEMPTS = 10;
+
+function isRecordRetentionExpired(record: {
+  readonly contentPurgedAt?: Date | null;
+  readonly createdAt?: Date | null;
+  readonly receivedAt?: Date | null;
+}): boolean {
+  if (record.contentPurgedAt != null) {
+    return true;
+  }
+  if (record.createdAt instanceof Date && isMessageContentExpired(record.createdAt)) {
+    return true;
+  }
+  if (record.receivedAt instanceof Date && isMessageContentExpired(record.receivedAt)) {
+    return true;
+  }
+  return false;
+}
 
 export function createPipelineStageService(
   options: CreatePipelineStageServiceOptions,
@@ -428,6 +446,40 @@ export function createPipelineStageService(
 
         const sortedItems = sortIncomingMessagesByTelegramOrder(group.items);
         const anchorItem = sortedItems[0];
+
+        if (
+          isRecordRetentionExpired(group) ||
+          (anchorItem && isRecordRetentionExpired(anchorItem))
+        ) {
+          const now = new Date();
+          await prisma.$transaction(async (tx) => {
+            await tx.incomingMediaGroup.update({
+              where: { id: group.id },
+              data: { status: MediaGroupStatus.FAILED, processedAt: now },
+            });
+            if (sortedItems.length > 0) {
+              await tx.incomingMessage.updateMany({
+                where: { id: { in: sortedItems.map((i) => i.id) }, userId: group.userId },
+                data: { status: IncomingMessageStatus.FAILED, processedAt: now },
+              });
+            }
+          }, PIPELINE_TX_OPTIONS);
+          logger.info(
+            {
+              component: 'pipeline-incoming',
+              incomingMediaGroupId: group.id,
+              userId: group.userId,
+              reason: 'RETENTION_EXPIRED',
+            },
+            'Skipped incoming media album because it exceeded 24-hour retention period',
+          );
+          return {
+            incomingPostId: anchorItem?.id ?? data.incomingPostId,
+            userId: group.userId,
+            status: 'skipped',
+            userDistributionsQueued: 0,
+          };
+        }
 
         const albumEligibility = entitlementService
           ? await entitlementService.checkDistributionEligibility({ userId: group.userId })
@@ -622,6 +674,7 @@ export function createPipelineStageService(
         }
 
         const now = new Date();
+        const retentionCutoff = computeRetentionCutoffUtc(now);
         const enqueuedAtMs = now.getTime();
         const outboxId = `ob_${randomUUID().replaceAll('-', '')}`;
         const userFilter = data.userId ?? null;
@@ -633,6 +686,7 @@ export function createPipelineStageService(
             readonly sourceId: string;
             readonly userStatus: UserStatus;
             readonly sourceStatus: SourceStatus;
+            readonly retentionExpired: boolean;
             readonly queuedCount: number;
           }>
         >`
@@ -645,6 +699,11 @@ export function createPipelineStageService(
               im.telegram_message_id,
               im.telegram_update_id,
               im.status AS incoming_status,
+              (
+                im.content_purged_at IS NOT NULL
+                OR im.created_at <= ${retentionCutoff}
+                OR im.received_at <= ${retentionCutoff}
+              ) AS retention_expired,
               u.status AS user_status,
               s.status AS source_status
             FROM incoming_messages im
@@ -657,6 +716,8 @@ export function createPipelineStageService(
           updated_incoming AS (
             UPDATE incoming_messages im
             SET status = CASE
+                  WHEN t.retention_expired
+                    THEN 'FAILED'::"IncomingMessageStatus"
                   WHEN t.user_status <> 'ACTIVE'::"UserStatus" OR t.source_status <> 'ACTIVE'::"SourceStatus"
                     THEN 'SKIPPED'::"IncomingMessageStatus"
                   WHEN t.incoming_status IN (
@@ -667,7 +728,9 @@ export function createPipelineStageService(
                   ELSE im.status
                 END,
                 processed_at = CASE
-                  WHEN t.user_status <> 'ACTIVE'::"UserStatus" OR t.source_status <> 'ACTIVE'::"SourceStatus"
+                  WHEN t.retention_expired
+                    OR t.user_status <> 'ACTIVE'::"UserStatus"
+                    OR t.source_status <> 'ACTIVE'::"SourceStatus"
                     THEN ${now}
                   ELSE im.processed_at
                 END,
@@ -675,7 +738,8 @@ export function createPipelineStageService(
             FROM target t
             WHERE im.id = t.id
               AND (
-                t.user_status <> 'ACTIVE'::"UserStatus"
+                t.retention_expired
+                OR t.user_status <> 'ACTIVE'::"UserStatus"
                 OR t.source_status <> 'ACTIVE'::"SourceStatus"
                 OR t.incoming_status IN (
                   'RECEIVED'::"IncomingMessageStatus",
@@ -728,7 +792,8 @@ export function createPipelineStageService(
               ${now},
               ${now}
             FROM target t
-            WHERE t.user_status = 'ACTIVE'::"UserStatus"
+            WHERE NOT t.retention_expired
+              AND t.user_status = 'ACTIVE'::"UserStatus"
               AND t.source_status = 'ACTIVE'::"SourceStatus"
             ON CONFLICT (dedupe_key) DO NOTHING
             RETURNING id
@@ -739,6 +804,7 @@ export function createPipelineStageService(
             t.source_id AS "sourceId",
             t.user_status AS "userStatus",
             t.source_status AS "sourceStatus",
+            t.retention_expired AS "retentionExpired",
             (SELECT COUNT(*)::int FROM inserted_outbox) AS "queuedCount"
           FROM target t
         `;
@@ -748,6 +814,24 @@ export function createPipelineStageService(
           throw new UnrecoverableError(
             `IncomingMessage ${data.incomingPostId} no longer exists; skipping permanently`,
           );
+        }
+
+        if (row.retentionExpired) {
+          logger.info(
+            {
+              component: 'pipeline-incoming',
+              incomingMessageId: row.id,
+              userId: row.userId,
+              reason: 'RETENTION_EXPIRED',
+            },
+            'Skipped incoming post because it exceeded 24-hour retention period',
+          );
+          return {
+            incomingPostId: row.id,
+            userId: row.userId,
+            status: 'skipped',
+            userDistributionsQueued: 0,
+          };
         }
 
         if (row.userStatus !== UserStatus.ACTIVE) {
@@ -812,6 +896,27 @@ export function createPipelineStageService(
         throw new UnrecoverableError(
           `IncomingMessage ${data.incomingPostId} no longer exists; skipping permanently`,
         );
+      }
+
+      if (isRecordRetentionExpired(incoming)) {
+        await repositories.incomingMessages
+          .updateStatusForUser(incoming.id, incoming.userId, IncomingMessageStatus.FAILED, new Date())
+          .catch(() => undefined);
+        logger.info(
+          {
+            component: 'pipeline-incoming',
+            incomingMessageId: incoming.id,
+            userId: incoming.userId,
+            reason: 'RETENTION_EXPIRED',
+          },
+          'Skipped edited incoming post because it exceeded 24-hour retention period',
+        );
+        return {
+          incomingPostId: incoming.id,
+          userId: incoming.userId,
+          status: 'skipped',
+          userDistributionsQueued: 0,
+        };
       }
 
       if (incoming.user.status !== UserStatus.ACTIVE) {
@@ -996,6 +1101,35 @@ export function createPipelineStageService(
 
         const sortedItems = sortIncomingMessagesByTelegramOrder(group.items);
         const anchorItem = sortedItems[0];
+
+        if (
+          isRecordRetentionExpired(group) ||
+          (anchorItem && isRecordRetentionExpired(anchorItem))
+        ) {
+          const now = new Date();
+          await prisma.$transaction(async (tx) => {
+            await tx.incomingMediaGroup.update({
+              where: { id: group.id },
+              data: { status: MediaGroupStatus.FAILED, processedAt: now },
+            });
+            if (sortedItems.length > 0) {
+              await tx.incomingMessage.updateMany({
+                where: { id: { in: sortedItems.map((i) => i.id) }, userId: data.userId },
+                data: { status: IncomingMessageStatus.FAILED, processedAt: now },
+              });
+            }
+          }, PIPELINE_TX_OPTIONS);
+          return {
+            incomingPostId: anchorItem?.id ?? data.incomingPostId,
+            userId: data.userId,
+            status: 'skipped',
+            destinationsMatched: 0,
+            uniqueLanguages: 0,
+            translationsQueued: 0,
+            deliveriesQueued: 0,
+          };
+        }
+
         const eligibleDestinations = activeDestinations.filter((dest) => dest.botCanPost);
         const albumRequiredCredits = Math.max(1, eligibleDestinations.length);
         const albumDistEligibility =
@@ -1427,6 +1561,22 @@ export function createPipelineStageService(
           );
         }
 
+        if (
+          incoming.contentPurgedAt !== null ||
+          isMessageContentExpired(incoming.createdAt) ||
+          isMessageContentExpired(incoming.receivedAt)
+        ) {
+          return {
+            incomingPostId: incoming.id,
+            userId: data.userId,
+            status: 'skipped',
+            destinationsMatched: 0,
+            uniqueLanguages: 0,
+            translationsQueued: 0,
+            deliveriesQueued: 0,
+          };
+        }
+
         const editEligibility = entitlementService
           ? await entitlementService.checkDistributionEligibility({
               userId: data.userId,
@@ -1809,7 +1959,7 @@ export function createPipelineStageService(
         );
       }
 
-      if (incoming.contentPurgedAt !== null || isMessageContentExpired(incoming.receivedAt)) {
+      if (isRecordRetentionExpired(incoming)) {
         await repositories.incomingMessages
           .updateStatusForUser(incoming.id, incoming.userId, IncomingMessageStatus.FAILED, new Date())
           .catch(() => undefined);
@@ -2508,6 +2658,7 @@ export function createPipelineStageService(
             readonly textContent: string | null;
             readonly captionContent: string | null;
             readonly contentFingerprint: string | null;
+            readonly createdAt: Date;
             readonly receivedAt: Date;
             readonly contentPurgedAt: Date | null;
             readonly defaultSourceLanguage: string | null;
@@ -2521,6 +2672,7 @@ export function createPipelineStageService(
             im.text_content AS "textContent",
             im.caption_content AS "captionContent",
             im.content_fingerprint AS "contentFingerprint",
+            im.created_at AS "createdAt",
             im.received_at AS "receivedAt",
             im.content_purged_at AS "contentPurgedAt",
             us.default_source_language AS "defaultSourceLanguage",
@@ -2827,12 +2979,61 @@ export function createPipelineStageService(
 
       const sourceMessage = sourceMessageRows[0];
       if (!sourceMessage) {
+        const orphanedDeliveries = await prisma.$transaction(async (tx) => {
+          await tx.translation
+            .update({
+              where: { id: translation.id },
+              data: {
+                status: TranslationStatus.FAILED,
+                errorCode: 'RETENTION_EXPIRED',
+                errorMessage: 'Source message no longer exists (deleted after retention period)',
+              },
+            })
+            .catch(() => undefined);
+          const pendingToCancel = await tx.delivery.findMany({
+            where: {
+              status: DeliveryStatus.PENDING,
+              OR: [
+                { translationId: translation.id },
+                { mediaItems: { some: { translationId: translation.id } } },
+              ],
+            },
+            select: { id: true, userId: true },
+          });
+          if (pendingToCancel.length > 0) {
+            await tx.delivery.updateMany({
+              where: { id: { in: pendingToCancel.map((d) => d.id) } },
+              data: {
+                status: DeliveryStatus.CANCELLED,
+                reconciliationNote: 'Cancelled: source message was deleted after 24-hour retention period',
+                lastError: 'Source message deleted before translation completed',
+              },
+            });
+          }
+          return pendingToCancel;
+        }, PIPELINE_TX_OPTIONS).catch(() => []);
+
+        if (entitlementService && orphanedDeliveries.length > 0) {
+          await Promise.all(
+            orphanedDeliveries.map((d) =>
+              entitlementService
+                .releaseDeliveryCreditReservation({
+                  userId: d.userId,
+                  deliveryId: d.id,
+                  reason: 'RETENTION_DEADLINE_EXPIRED',
+                  notifyUser: false,
+                })
+                .catch(() => undefined),
+            ),
+          );
+        }
+
         throw new UnrecoverableError(
           `Sample IncomingMessage ${data.incomingPostId} not found for translation ${translation.id}`,
         );
       }
 
-      if (sourceMessage.contentPurgedAt !== null) {
+      if (isRecordRetentionExpired(sourceMessage) || isRecordRetentionExpired(translation)) {
         const cancelledDeliveries = await prisma.$transaction(async (tx) => {
           await tx.translation.update({
             where: { id: translation.id },
@@ -3374,6 +3575,14 @@ export function createPipelineStageService(
       );
 
       if (!execContext) {
+        await entitlementService
+          ?.releaseDeliveryCreditReservation({
+            userId: data.userId,
+            deliveryId: data.deliveryRecordId,
+            reason: 'DELIVERY_RECORD_DELETED_OR_NOT_FOUND',
+            notifyUser: false,
+          })
+          .catch(() => undefined);
         throw new UnrecoverableError(
           `Delivery ${data.deliveryRecordId} not found for user ${data.userId}`,
         );
@@ -3736,10 +3945,7 @@ export function createPipelineStageService(
         throw new UnrecoverableError(errorMsg);
       }
 
-      if (
-        incomingMessage.contentPurgedAt !== null ||
-        isMessageContentExpired(incomingMessage.receivedAt)
-      ) {
+      if (isRecordRetentionExpired(delivery) || isRecordRetentionExpired(incomingMessage)) {
         const reason = 'Cancelled: message exceeded 24-hour content retention deadline';
         await entitlementService
           ?.releaseDeliveryCreditReservation({
@@ -4554,7 +4760,7 @@ export function createPipelineStageService(
         };
       }
 
-      if (editSync.incomingMessage.contentPurgedAt !== null) {
+      if (isRecordRetentionExpired(editSync.incomingMessage) || isRecordRetentionExpired(editSync)) {
         await repositories.messageSyncs.markEditSyncResultForUser({
           editSyncId: editSync.id,
           userId: data.userId,

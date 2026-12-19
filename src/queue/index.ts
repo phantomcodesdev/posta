@@ -30,7 +30,14 @@ export {
   type UserDistributionJobData,
   type UserDistributionJobResult,
 } from './jobs/job-types.js';
-export { QUEUE_POLICIES, type QueuePolicyConfig } from './queues/queue-config.js';
+export {
+  MAX_QUEUE_EVENT_STREAM_LENGTH,
+  ONE_HOUR_SECONDS,
+  QUEUE_POLICIES,
+  TWENTY_FOUR_HOURS_SECONDS,
+  resolveQueueRetentionMs,
+  type QueuePolicyConfig,
+} from './queues/queue-config.js';
 export {
   createQueueRegistry,
   type CreateQueueRegistryOptions,

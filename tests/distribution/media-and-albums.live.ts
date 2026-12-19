@@ -153,6 +153,7 @@ describe.skipIf(!HAS_LIVE_CONFIG)(
         receivedAt: now,
         processedAt: now,
         contentPurgedAt: null,
+        createdAt: now,
         updatedAt: now,
       });
 
